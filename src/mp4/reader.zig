@@ -291,6 +291,38 @@ test "Mp4Reader: init parses moov and deinit releases memory" {
     try testing.expectEqual(2, file_reader.mp4_reader.moov.traks.items.len);
 }
 
+test "Mp4Reader: init skips a box with a 64-bit size before moov" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+
+    const sample = try Io.Dir.cwd().readFileAlloc(io, "fixtures/sample.mp4", allocator, .unlimited);
+    defer allocator.free(sample);
+
+    const file = try tmp_dir.dir.createFile(io, "large.mp4", .{ .read = true });
+    defer file.close(io);
+
+    const ftyp_size = 32;
+    var file_writer = file.writer(io, &.{});
+    const writer = &file_writer.interface;
+    try writer.writeAll(sample[0..ftyp_size]);
+    try (box.Header{ .type = .mdat, .size = 32, .uuid = null, .large_size = true }).write(writer);
+    try writer.splatByteAll(0, 16);
+    try writer.writeAll(sample[ftyp_size..]);
+    try writer.flush();
+
+    var buffer: [1024]u8 = undefined;
+    var file_reader = file.reader(io, &buffer);
+    var seek_reader = SeekableReader.fromFile(&file_reader);
+
+    var mp4_reader = try Mp4Reader.init(allocator, &seek_reader);
+    defer mp4_reader.deinit(allocator);
+
+    try testing.expectEqual(2, mp4_reader.moov.traks.items.len);
+}
+
 test "Mp4Reader: streamIterator yields video then audio then null" {
     const allocator = testing.allocator;
     const io = testing.io;
