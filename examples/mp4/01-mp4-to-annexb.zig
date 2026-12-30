@@ -8,7 +8,7 @@ const media = @import("media");
 const Box = mp4.Box;
 
 pub fn main(init: std.process.Init) !void {
-    var args_iterator = init.minimal.args.iterate();
+    var args_iterator = try init.minimal.args.iterateAllocator(init.gpa);
     defer args_iterator.deinit();
 
     _ = args_iterator.skip(); // Skip the program name

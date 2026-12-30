@@ -54,6 +54,8 @@ pub fn build(b: *std.Build) void {
             .{ .file = "examples/mp4/01-mp4-to-annexb.zig", .name = "mp4_to_annexb" },
         };
 
+        const examples_step = b.step("examples", "Build all examples");
+
         for (examples) |ex| {
             const exe = b.addExecutable(.{
                 .name = ex.name,
@@ -67,6 +69,8 @@ pub fn build(b: *std.Build) void {
                     },
                 }),
             });
+
+            examples_step.dependOn(&exe.step);
 
             const run_cmd = b.addRunArtifact(exe);
             run_cmd.addPassthruArgs();

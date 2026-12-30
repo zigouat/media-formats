@@ -82,6 +82,16 @@ pub const SampleEntryWriteError = WriteError || error{
     InvalidAudioSampleEntry,
 };
 
+const version_flags_size = Header.full_box_header_size - Header.box_header_size;
+// version + flags + entry_count
+const table_header_size = version_flags_size + @sizeOf(u32);
+
+const unity_matrix = [9]u32{
+    0x00010000, 0,          0,
+    0,          0x00010000, 0,
+    0,          0,          0x40000000,
+};
+
 /// The type of a track, determined by the handler type in the Hdlr box.
 pub const TrakType = enum { video, audio, hint, unknown };
 
@@ -93,24 +103,32 @@ pub const Header = struct {
     type: BoxType,
     size: u64,
     uuid: ?[16]u8,
+    large_size: bool = false,
 
     pub fn new(box_type: BoxType, size: u64) Header {
         return .{
             .type = box_type,
             .size = size,
             .uuid = null,
+            .large_size = size > std.math.maxInt(u32),
         };
     }
 
-    pub fn payloadSize(self: *const Header) usize {
-        return @as(usize, @intCast(self.size)) - (if (self.type == .uuid) @as(usize, 16) else @as(usize, 0)) -| Header.box_header_size;
+    /// Size of the box content, excluding the header.
+    ///
+    /// Returns 0 if `size` is smaller than the header itself.
+    pub fn payloadSize(header: *const Header) u64 {
+        const large_size: u64 = if (header.large_size) 8 else 0;
+        const uuid_size: u64 = if (header.type == .uuid) 16 else 0;
+        return header.size -| (box_header_size + large_size + uuid_size);
     }
 
     pub fn parse(reader: *Reader) ReadError!Header {
         var size: u64 = try reader.takeInt(u32, .big);
         const box_type: BoxType = @fromBackingInt(@intCast(try reader.takeInt(u32, .big)));
 
-        if (size == 1) {
+        const large_size = size == 1;
+        if (large_size) {
             size = try reader.takeInt(u64, .big);
         }
 
@@ -125,11 +143,12 @@ pub const Header = struct {
             .type = box_type,
             .size = size,
             .uuid = uuid,
+            .large_size = large_size,
         };
     }
 
     pub fn write(self: *const Header, writer: *std.Io.Writer) WriteError!void {
-        if (self.size > std.math.maxInt(u32)) {
+        if (self.large_size) {
             @branchHint(.unlikely);
             try writer.writeInt(u32, 1, .big);
             try writer.writeInt(u32, @backingInt(self.type), .big);
@@ -140,6 +159,11 @@ pub const Header = struct {
         }
 
         if (self.type == .uuid) try writer.writeAll(&self.uuid.?);
+    }
+
+    // For payloads that are loaded in memory: one that doesn't fit the address space can't be allocated.
+    fn payloadLen(header: *const Header) Allocator.Error!usize {
+        return std.math.cast(usize, header.payloadSize()) orelse error.OutOfMemory;
     }
 };
 
@@ -222,7 +246,7 @@ pub const Moov = struct {
             switch (inner_header.type) {
                 .mvhd => mvhd = try Mvhd.parse(inner_header, reader),
                 .trak => try traks.append(allocator, try Trak.parse(allocator, inner_header, reader)),
-                else => try reader.discardAll(inner_header.payloadSize()),
+                else => try reader.discardAll64(inner_header.payloadSize()),
             }
         }
 
@@ -254,7 +278,10 @@ pub const Mvhd = struct {
     next_track_id: u32 = 1,
 
     pub fn size(self: *const Mvhd) usize {
-        return Header.full_box_header_size + 80 + @as(u8, if (self.version == 1) 28 else 16);
+        // creation_time + modification_time + timescale + duration
+        const times_size: usize = if (self.version == 1) 8 + 8 + 4 + 8 else 4 + 4 + 4 + 4;
+        // rate + volume + reserved + matrix + pre_defined + next_track_id
+        return Header.full_box_header_size + times_size + 4 + 2 + 10 + @sizeOf(@TypeOf(unity_matrix)) + 24 + 4;
     }
 
     pub fn parse(header: Header, reader: *std.Io.Reader) ReadError!Mvhd {
@@ -277,7 +304,8 @@ pub const Mvhd = struct {
             mvhd.duration = try reader.takeInt(u32, .big);
         }
 
-        _ = try reader.discard(.limited(76));
+        // rate + volume + reserved + matrix + pre_defined
+        _ = try reader.discard(.limited(4 + 2 + 10 + @sizeOf(@TypeOf(unity_matrix)) + 24));
         mvhd.next_track_id = try reader.takeInt(u32, .big);
         return mvhd;
     }
@@ -306,12 +334,7 @@ pub const Mvhd = struct {
         const reserved: [10]u8 = @splat(0);
         try writer.writeAll(&reserved); // reserved
 
-        const matrix = [9]u32{
-            0x00010000, 0,          0,
-            0,          0x00010000, 0,
-            0,          0,          0x40000000,
-        };
-        try writer.writeSliceEndian(u32, &matrix, .big);
+        try writer.writeSliceEndian(u32, &unity_matrix, .big);
 
         const predefined: [24]u8 = @splat(0);
         _ = try writer.writeAll(&predefined); // pre_defined
@@ -342,7 +365,7 @@ pub const Trak = struct {
             switch (inner_header.type) {
                 .tkhd => tkhd = try Tkhd.parse(reader, inner_header),
                 .mdia => mdia = try Mdia.parse(allocator, inner_header, reader),
-                else => try reader.discardAll(inner_header.payloadSize()),
+                else => try reader.discardAll64(inner_header.payloadSize()),
             }
         }
 
@@ -430,7 +453,7 @@ pub const Mvex = struct {
             switch (inner_header.type) {
                 .mehd => mvex.mehd = try Mehd.parse(reader, inner_header),
                 .trex => try mvex.trex.append(allocator, try Trex.parse(reader, inner_header)),
-                else => try reader.discardAll(inner_header.payloadSize()),
+                else => try reader.discardAll64(inner_header.payloadSize()),
             }
         }
 
@@ -494,7 +517,7 @@ pub const Trex = struct {
     default_sample_flags: u32,
 
     pub fn size(_: *const Trex) usize {
-        return Header.full_box_header_size + 20;
+        return Header.full_box_header_size + 5 * @sizeOf(u32);
     }
 
     pub fn parse(reader: *Reader, header: Header) ReadError!Trex {
@@ -508,7 +531,7 @@ pub const Trex = struct {
 
         if (trex.size() != header.size) return error.InvalidTrexBox;
 
-        try reader.discardAll(4); // version + flags
+        try reader.discardAll(version_flags_size);
         trex.track_id = try reader.takeInt(u32, .big);
         trex.default_sample_description_index = try reader.takeInt(u32, .big);
         trex.default_sample_duration = try reader.takeInt(u32, .big);
@@ -551,7 +574,10 @@ pub const Tkhd = struct {
     };
 
     pub fn size(self: *const Tkhd) usize {
-        return Header.full_box_header_size + 60 + @as(u8, if (self.version == 1) 32 else 20);
+        // creation_time + modification_time + track_id + reserved + duration
+        const times_size: usize = if (self.version == 1) 8 + 8 + 4 + 4 + 8 else 4 + 4 + 4 + 4 + 4;
+        // reserved + matrix + width + height
+        return Header.full_box_header_size + times_size + 16 + @sizeOf(@TypeOf(unity_matrix)) + 4 + 4;
     }
 
     pub fn parse(reader: *Reader, header: Header) ReadError!Tkhd {
@@ -584,7 +610,7 @@ pub const Tkhd = struct {
             tkhd.duration = try reader.takeInt(u32, .big);
         }
 
-        _ = try reader.discard(.limited(52)); // reserved + matrix
+        _ = try reader.discard(.limited(16 + @sizeOf(@TypeOf(unity_matrix)))); // reserved + matrix
         tkhd.width = @intCast(try reader.takeInt(u32, .big) >> 16);
         tkhd.height = @intCast(try reader.takeInt(u32, .big) >> 16);
 
@@ -614,12 +640,7 @@ pub const Tkhd = struct {
         const reserved: [16]u8 = @splat(0);
         _ = try writer.writeAll(&reserved); // reserved
 
-        const matrix = [9]u32{
-            0x00010000, 0,          0,
-            0,          0x00010000, 0,
-            0,          0,          0x40000000,
-        };
-        try writer.writeSliceEndian(u32, &matrix, .big);
+        try writer.writeSliceEndian(u32, &unity_matrix, .big);
 
         try writer.writeInt(u32, @as(u32, self.width) << 16, .big);
         try writer.writeInt(u32, @as(u32, self.height) << 16, .big);
@@ -652,7 +673,7 @@ pub const Mdia = struct {
                 .mdhd => mdhd = try Mdhd.parse(inner_header, reader),
                 .hdlr => hdlr = try Hdlr.parse(allocator, inner_header, reader),
                 .minf => minf = try Minf.parse(allocator, inner_header, reader),
-                else => _ = try reader.discard(.limited(inner_header.payloadSize())),
+                else => try reader.discardAll64(inner_header.payloadSize()),
             }
         }
 
@@ -691,7 +712,10 @@ pub const Mdhd = struct {
     }
 
     pub fn size(self: *const Mdhd) usize {
-        return Header.full_box_header_size + @as(u8, if (self.version == 1) 28 else 16) + 4;
+        // creation_time + modification_time + timescale + duration
+        const times_size: usize = if (self.version == 1) 8 + 8 + 4 + 8 else 4 + 4 + 4 + 4;
+        // language + pre_defined
+        return Header.full_box_header_size + times_size + 2 + 2;
     }
 
     pub fn parse(header: Header, reader: *Reader) ReadError!Mdhd {
@@ -707,11 +731,11 @@ pub const Mdhd = struct {
 
         reader.toss(3); // flags
         if (version == 1) {
-            reader.toss(16);
+            reader.toss(8 + 8); // creation_time + modification_time
             mdhd.timescale = try reader.takeInt(u32, .big);
             mdhd.duration = try reader.takeInt(u64, .big);
         } else {
-            reader.toss(8);
+            reader.toss(4 + 4); // creation_time + modification_time
             mdhd.timescale = try reader.takeInt(u32, .big);
             mdhd.duration = try reader.takeInt(u32, .big);
         }
@@ -758,8 +782,11 @@ pub const Hdlr = struct {
     handler_type: u32,
     name: []u8,
 
+    // version + flags + pre_defined + handler_type + reserved + name null terminator
+    const fixed_size = version_flags_size + 4 + 4 + 12 + 1;
+
     pub fn size(self: *const Hdlr) usize {
-        return Header.full_box_header_size + 20 + self.name.len + 1;
+        return Header.box_header_size + fixed_size + self.name.len;
     }
 
     pub fn parse(allocator: Allocator, header: Header, reader: *Reader) ReadError!Hdlr {
@@ -768,13 +795,13 @@ pub const Hdlr = struct {
             .name = &.{},
         };
 
-        if (header.size < hdlr.size()) return error.InvalidHdlrBox;
+        if (header.payloadSize() < fixed_size) return error.InvalidHdlrBox;
 
         _ = try reader.discard(.limited(8)); // version + flags + pre_defined
         hdlr.handler_type = try reader.takeInt(u32, .big);
         _ = try reader.discard(.limited(12)); // reserved
 
-        const name_size = header.payloadSize() - 25;
+        const name_size = try header.payloadLen() - fixed_size;
         hdlr.name = try allocator.alloc(u8, name_size);
         errdefer hdlr.deinit(allocator);
         @memcpy(hdlr.name, try reader.take(name_size));
@@ -832,7 +859,7 @@ pub const Minf = struct {
                         .smhd => handler = .{ .audio = .{} },
                         else => {},
                     }
-                    _ = try reader.discard(.limited(inner_header.payloadSize()));
+                    try reader.discardAll64(inner_header.payloadSize());
                 },
             }
         }
@@ -891,20 +918,20 @@ pub const Dref = struct {
     pub fn size(self: *const Dref) usize {
         var entries_size: usize = 0;
         for (self.entries.items) |entry| entries_size += entry.size();
-        return Header.full_box_header_size + 4 + entries_size;
+        return Header.box_header_size + table_header_size + entries_size;
     }
 
     pub fn parse(allocator: Allocator, header: Header, reader: *Reader) ReadError!Dref {
-        if (header.payloadSize() < 8) return error.InvalidDrefBox;
+        if (header.payloadSize() < table_header_size) return error.InvalidDrefBox;
 
-        _ = try reader.discard(.limited(4)); // version + flags
+        _ = try reader.discard(.limited(version_flags_size));
         const entry_count = try reader.takeInt(u32, .big);
         if (entry_count == 0) return error.InvalidDrefBox;
 
         var dref = Dref{ .entries = try .initCapacity(allocator, entry_count) };
         errdefer dref.deinit(allocator);
 
-        var offset: u64 = 8;
+        var offset: u64 = table_header_size;
         for (0..entry_count) |_| {
             const inner_header = try Header.parse(reader);
             offset += inner_header.size;
@@ -912,7 +939,7 @@ pub const Dref = struct {
 
             switch (inner_header.type) {
                 .@"url " => try dref.entries.append(allocator, try DataEntryUrl.parse(allocator, inner_header, reader)),
-                else => _ = try reader.discard(.limited(inner_header.payloadSize())),
+                else => try reader.discardAll64(inner_header.payloadSize()),
             }
         }
 
@@ -943,15 +970,15 @@ pub const DataEntryUrl = struct {
     }
 
     pub fn parse(allocator: Allocator, header: Header, reader: *Reader) ReadError!DataEntryUrl {
-        if (header.payloadSize() < 4) return error.InvalidDataEntryUrlBox;
+        if (header.payloadSize() < version_flags_size) return error.InvalidDataEntryUrlBox;
 
-        _ = try reader.discard(.limited(4)); // version + flags
+        _ = try reader.discard(.limited(version_flags_size));
 
         var box = DataEntryUrl{ .url = &.{} };
-        const url_size = header.payloadSize() - 4;
+        const url_size = try header.payloadLen() - version_flags_size;
         if (url_size == 0) return box;
 
-        box.url = try allocator.alloc(u8, header.payloadSize() - 4);
+        box.url = try allocator.alloc(u8, url_size);
         @memcpy(box.url, try reader.take(url_size));
         return box;
     }
@@ -1094,7 +1121,7 @@ pub const Stbl = struct {
                 .stsc => stsc = try Stsc.parse(allocator, inner_header, reader),
                 .stco => stco = try Stco.parse(allocator, inner_header, reader),
                 .co64 => co64 = try Co64.parse(allocator, inner_header, reader),
-                else => _ = try reader.discard(.limited(inner_header.payloadSize())),
+                else => try reader.discardAll64(inner_header.payloadSize()),
             }
         }
 
@@ -1178,13 +1205,13 @@ pub const Stsd = struct {
     pub fn size(self: *const Stsd) usize {
         var entries_size: usize = 0;
         for (self.entries.items) |entry| entries_size += entry.size();
-        return Header.full_box_header_size + 4 + entries_size;
+        return Header.box_header_size + table_header_size + entries_size;
     }
 
     pub fn parse(allocator: Allocator, header: Header, reader: *Reader) ReadError!Stsd {
-        if (header.payloadSize() < 8) return error.InvalidStsdBox;
+        if (header.payloadSize() < table_header_size) return error.InvalidStsdBox;
 
-        _ = try reader.discard(.limited(4)); // version + flags
+        _ = try reader.discard(.limited(version_flags_size));
         const entry_count = try reader.takeInt(u32, .big);
         if (entry_count == 0) return error.InvalidStsdBox;
 
@@ -1201,7 +1228,7 @@ pub const Stsd = struct {
                 .avc1, .avc3 => try stsd.entries.append(allocator, .{ .video = try VideoSampleEntry.parse(allocator, inner_header, reader) }),
                 .hvc1, .hev1 => try stsd.entries.append(allocator, .{ .video = try VideoSampleEntry.parse(allocator, inner_header, reader) }),
                 .mp4a => try stsd.entries.append(allocator, .{ .audio = try AudioSampleEntry.parse(allocator, inner_header, reader) }),
-                else => _ = try reader.discard(.limited(inner_header.payloadSize())),
+                else => try reader.discardAll64(inner_header.payloadSize()),
             }
         }
 
@@ -1232,7 +1259,7 @@ pub const SampleEntry = union(enum) {
         switch (self.*) {
             .video => |v| return v.size(),
             .audio => |a| return a.size(),
-            .unknown => return 8,
+            .unknown => return Header.box_header_size,
         }
     }
 
@@ -1270,13 +1297,16 @@ pub const VideoSampleEntry = struct {
     codec_config: []u8,
     tag: u32 = 0,
 
+    // Fields that precede the codec configuration box.
+    const fixed_size = 78;
+
     pub fn size(self: *const VideoSampleEntry) usize {
         const codec_config_size = self.codec_config.len + Header.box_header_size;
-        return Header.box_header_size + 78 + codec_config_size;
+        return Header.box_header_size + fixed_size + codec_config_size;
     }
 
     pub fn parse(allocator: Allocator, header: Header, reader: *Reader) ReadError!VideoSampleEntry {
-        if (header.payloadSize() < 78) return error.InvalidVideoSampleEntry;
+        if (header.payloadSize() < fixed_size) return error.InvalidVideoSampleEntry;
 
         _ = try reader.discard(.limited(6)); // reserved
 
@@ -1303,17 +1333,17 @@ pub const VideoSampleEntry = struct {
 
         _ = try reader.discardAll(50); // reserved
 
-        var offset: u64 = 78;
+        var offset: u64 = fixed_size;
         while (offset < header.payloadSize()) {
             const inner_header = try Header.parse(reader);
             offset += inner_header.size;
             if (offset > header.payloadSize()) return error.InvalidVideoSampleEntry;
             switch (inner_header.type) {
                 .avcC, .hvcC => {
-                    const config = try reader.take(inner_header.payloadSize());
+                    const config = try reader.take(try inner_header.payloadLen());
                     sample_entry.codec_config = try allocator.dupe(u8, config);
                 },
-                else => _ = try reader.discard(.limited(inner_header.payloadSize())),
+                else => try reader.discardAll64(inner_header.payloadSize()),
             }
         }
 
@@ -1387,13 +1417,16 @@ pub const AudioSampleEntry = struct {
     samplerate: u32,
     codec_config: []u8,
 
+    // Fields that precede the codec configuration box.
+    const fixed_size = 28;
+
     pub fn size(self: *const AudioSampleEntry) usize {
         const codec_config_size = self.codec_config.len + Header.box_header_size;
-        return Header.box_header_size + 28 + codec_config_size;
+        return Header.box_header_size + fixed_size + codec_config_size;
     }
 
     pub fn parse(allocator: Allocator, header: Header, reader: *Reader) ReadError!AudioSampleEntry {
-        if (header.payloadSize() < 28) return error.InvalidAudioSampleEntry;
+        if (header.payloadSize() < fixed_size) return error.InvalidAudioSampleEntry;
 
         _ = try reader.discard(.limited(6)); // reserved
 
@@ -1415,19 +1448,19 @@ pub const AudioSampleEntry = struct {
         _ = try reader.discard(.limited(4)); // pre_defined + reserved
         sample_entry.samplerate = try reader.takeInt(u32, .big) >> 16;
 
-        var offset: u64 = 28;
+        var offset: u64 = fixed_size;
         while (offset < header.payloadSize()) {
             const inner_header = try Header.parse(reader);
             offset += inner_header.size;
             if (offset > header.payloadSize()) return error.InvalidAudioSampleEntry;
             switch (inner_header.type) {
                 .esds => {
-                    const data = try reader.take(inner_header.payloadSize());
+                    const data = try reader.take(try inner_header.payloadLen());
                     sample_entry.codec = .aac;
                     sample_entry.tag = @backingInt(inner_header.type);
                     sample_entry.codec_config = try allocator.dupe(u8, data);
                 },
-                else => _ = try reader.discard(.limited(inner_header.payloadSize())),
+                else => try reader.discardAll64(inner_header.payloadSize()),
             }
         }
 
@@ -1457,7 +1490,7 @@ pub const AudioSampleEntry = struct {
 
         switch (self.codec) {
             .aac => {
-                const config_header = Header.new(.esds, self.codec_config.len + 8);
+                const config_header = Header.new(.esds, self.codec_config.len + Header.box_header_size);
                 try config_header.write(writer);
                 try writer.writeAll(self.codec_config);
             },
@@ -1495,15 +1528,15 @@ pub const Stts = struct {
     }
 
     pub fn size(self: *const Stts) usize {
-        return Header.full_box_header_size + 4 + self.samples.items.len * 8;
+        return Header.box_header_size + table_header_size + self.samples.items.len * @sizeOf(TimeToSampleEntry);
     }
 
     pub fn parse(allocator: Allocator, header: Header, reader: *Reader) ReadError!Stts {
-        if (header.payloadSize() < 8) return error.InvalidSttsBox;
+        if (header.payloadSize() < table_header_size) return error.InvalidSttsBox;
 
-        _ = try reader.discard(.limited(4)); // version + flags
+        _ = try reader.discard(.limited(version_flags_size));
         const entry_count = try reader.takeInt(u32, .big);
-        if (header.payloadSize() != 8 + entry_count * @sizeOf(TimeToSampleEntry)) return error.InvalidSttsBox;
+        if (header.payloadSize() != table_header_size + entry_count * @sizeOf(TimeToSampleEntry)) return error.InvalidSttsBox;
 
         var stts = Stts{
             .samples = try .initCapacity(allocator, entry_count),
@@ -1553,16 +1586,16 @@ pub const Ctts = struct {
     pub const empty = Ctts{ .version = 0, .samples = .empty };
 
     pub fn size(self: *const Ctts) usize {
-        return Header.full_box_header_size + 4 + self.samples.items.len * @sizeOf(CompositionTimeToSampleEntry);
+        return Header.box_header_size + table_header_size + self.samples.items.len * @sizeOf(CompositionTimeToSampleEntry);
     }
 
     pub fn parse(allocator: Allocator, header: Header, reader: *Reader) ReadError!Ctts {
-        if (header.payloadSize() < 8) return error.InvalidCttsBox;
+        if (header.payloadSize() < table_header_size) return error.InvalidCttsBox;
 
         const version = try reader.takeByte();
         _ = try reader.discard(.limited(3)); // version + flags
         const entry_count = try reader.takeInt(u32, .big);
-        if (header.payloadSize() != 8 + entry_count * @sizeOf(CompositionTimeToSampleEntry)) return error.InvalidCttsBox;
+        if (header.payloadSize() != table_header_size + entry_count * @sizeOf(CompositionTimeToSampleEntry)) return error.InvalidCttsBox;
 
         var ctts = Ctts{ .version = version, .samples = try .initCapacity(allocator, entry_count) };
         errdefer ctts.deinit(allocator);
@@ -1613,20 +1646,20 @@ pub const Stss = struct {
     pub const empty = Stss{ .samples = .empty };
 
     pub fn size(self: *const Stss) usize {
-        return Header.full_box_header_size + 4 + self.samples.items.len * 4;
+        return Header.box_header_size + table_header_size + self.samples.items.len * @sizeOf(u32);
     }
 
     pub fn parse(allocator: Allocator, header: Header, reader: *Reader) ReadError!Stss {
-        if (header.payloadSize() < 8) return error.InvalidStssBox;
+        if (header.payloadSize() < table_header_size) return error.InvalidStssBox;
 
-        reader.toss(4); // version + flags
+        reader.toss(version_flags_size);
         const entry_count = try reader.takeInt(u32, .big);
         var stss = Stss{
             .samples = try .initCapacity(allocator, entry_count),
         };
         errdefer stss.deinit(allocator);
 
-        if (header.payloadSize() != 8 + entry_count * 4) return error.InvalidStssBox;
+        if (header.payloadSize() != table_header_size + entry_count * @sizeOf(u32)) return error.InvalidStssBox;
 
         for (0..entry_count) |_| {
             const sample_number = try reader.takeInt(u32, .big);
@@ -1656,6 +1689,9 @@ pub const Stsz = struct {
     sample_count: u32,
     samples: std.ArrayList(u32),
 
+    // version + flags + sample_size + sample_count
+    const fixed_size = version_flags_size + 2 * @sizeOf(u32);
+
     pub const empty = Stsz{ .sample_size = 0, .sample_count = 0, .samples = .empty };
 
     pub fn deinit(self: *Stsz, allocator: Allocator) void {
@@ -1663,17 +1699,17 @@ pub const Stsz = struct {
     }
 
     pub fn size(self: *const Stsz) usize {
-        return Header.full_box_header_size + 8 + self.samples.items.len * 4;
+        return Header.box_header_size + fixed_size + self.samples.items.len * @sizeOf(u32);
     }
 
     pub fn parse(allocator: Allocator, header: Header, reader: *Reader) ReadError!Stsz {
-        if (header.payloadSize() < 12) return error.InvalidStszBox;
+        if (header.payloadSize() < fixed_size) return error.InvalidStszBox;
 
-        _ = try reader.discard(.limited(4)); // version + flags
+        _ = try reader.discard(.limited(version_flags_size));
         const sample_size = try reader.takeInt(u32, .big);
         const sample_count = try reader.takeInt(u32, .big);
 
-        if (header.payloadSize() != 12 + sample_count * 4) return error.InvalidStszBox;
+        if (header.payloadSize() != fixed_size + sample_count * @sizeOf(u32)) return error.InvalidStszBox;
 
         var stsz = Stsz{
             .sample_size = sample_size,
@@ -1730,15 +1766,15 @@ pub const Stsc = struct {
     pub const empty = Stsc{ .entries = .empty };
 
     pub fn size(self: *const Stsc) usize {
-        return Header.full_box_header_size + 4 + self.entries.items.len * @sizeOf(SampleToChunkEntry);
+        return Header.box_header_size + table_header_size + self.entries.items.len * @sizeOf(SampleToChunkEntry);
     }
 
     pub fn parse(allocator: Allocator, header: Header, reader: *Reader) ReadError!Stsc {
-        if (header.payloadSize() < 8) return error.InvalidStscBox;
+        if (header.payloadSize() < table_header_size) return error.InvalidStscBox;
 
-        _ = try reader.discard(.limited(4)); // version + flags
+        _ = try reader.discard(.limited(version_flags_size));
         const entry_count = try reader.takeInt(u32, .big);
-        if (header.payloadSize() != 8 + entry_count * @sizeOf(SampleToChunkEntry)) return error.InvalidStscBox;
+        if (header.payloadSize() != table_header_size + entry_count * @sizeOf(SampleToChunkEntry)) return error.InvalidStscBox;
 
         var stsc = Stsc{ .entries = try .initCapacity(allocator, entry_count) };
         stsc.entries.expandToCapacity();
@@ -1780,15 +1816,15 @@ pub const Stco = struct {
     pub const empty = Stco{ .entries = .empty };
 
     pub fn size(self: *const Stco) usize {
-        return Header.full_box_header_size + 4 + self.entries.items.len * @sizeOf(u32);
+        return Header.box_header_size + table_header_size + self.entries.items.len * @sizeOf(u32);
     }
 
     pub fn parse(allocator: Allocator, header: Header, reader: *Reader) ReadError!Stco {
-        if (header.payloadSize() < 8) return error.InvalidStcoBox;
+        if (header.payloadSize() < table_header_size) return error.InvalidStcoBox;
 
-        reader.toss(4); // version + flags
+        reader.toss(version_flags_size);
         const entry_count = try reader.takeInt(u32, .big);
-        if (header.payloadSize() != 8 + entry_count * @sizeOf(u32)) return error.InvalidStcoBox;
+        if (header.payloadSize() != table_header_size + entry_count * @sizeOf(u32)) return error.InvalidStcoBox;
 
         var stco = Stco{ .entries = try .initCapacity(allocator, entry_count) };
         stco.entries.expandToCapacity();
@@ -1817,20 +1853,20 @@ pub const Co64 = struct {
     entries: std.ArrayList(u64),
 
     pub fn size(self: *const Co64) usize {
-        return Header.full_box_header_size + 4 + self.entries.items.len * @sizeOf(u64);
+        return Header.box_header_size + table_header_size + self.entries.items.len * @sizeOf(u64);
     }
 
     pub fn parse(allocator: Allocator, header: Header, reader: *Reader) ReadError!Co64 {
-        if (header.payloadSize() < 8) return error.InvalidCo64Box;
+        if (header.payloadSize() < table_header_size) return error.InvalidCo64Box;
 
-        reader.toss(4); // version + flags
+        reader.toss(version_flags_size);
         const entry_count = try reader.takeInt(u32, .big);
         var co64 = Co64{
             .entries = try .initCapacity(allocator, entry_count),
         };
         errdefer co64.deinit(allocator);
 
-        if (header.payloadSize() != (entry_count + 1) * 8) return error.InvalidCo64Box;
+        if (header.payloadSize() != table_header_size + entry_count * @sizeOf(u64)) return error.InvalidCo64Box;
 
         for (0..entry_count) |_| {
             try co64.entries.append(allocator, try reader.takeInt(u64, .big));
@@ -2105,6 +2141,20 @@ test "Header: parse long box" {
 
     try std.testing.expect(header.type == .ftyp);
     try std.testing.expect(header.size == 32);
+    try std.testing.expectEqual(16, header.payloadSize());
+
+    var buffer: [data.len]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    try header.write(&writer);
+    try std.testing.expectEqualSlices(u8, &data, writer.buffered());
+}
+
+test "Header: payload size is 0 when the box is smaller than its header" {
+    const uuid_box = Header{ .type = .uuid, .size = 10, .uuid = @splat(0) };
+    try std.testing.expectEqual(0, uuid_box.payloadSize());
+
+    const large_box = Header{ .type = .mdat, .size = 10, .uuid = null, .large_size = true };
+    try std.testing.expectEqual(0, large_box.payloadSize());
 }
 
 test "Header: parse uuid box" {
@@ -3602,7 +3652,7 @@ test "Ftyp: serialize-parse" {
 
     var reader = Reader.fixed(wa.writer.buffered());
     const header = try Header.parse(&reader);
-    var ftyp2 = try Ftyp.parse(allocator, &reader, header.payloadSize());
+    var ftyp2 = try Ftyp.parse(allocator, &reader, try header.payloadLen());
     defer ftyp2.deinit(allocator);
 
     try std.testing.expectEqualSlices(u8, &ftyp.major_brand, &ftyp2.major_brand);

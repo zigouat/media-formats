@@ -21,6 +21,11 @@ jobs:
         with:
           version: 0.17.1
       - run: zig build test --summary all
+      - name: Test 32-bit
+        if: matrix.os == 'ubuntu-latest'
+        run: zig build test -Dtarget=x86-linux --summary all
+      - name: Build examples
+        run: zig build examples --summary all
   lint:
     runs-on: ubuntu-latest
     steps:
@@ -28,4 +33,4 @@ jobs:
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
-      - run: zig fmt --check src/*.zig
+      - run: zig fmt --check src examples build.zig
