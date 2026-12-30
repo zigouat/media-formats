@@ -254,7 +254,13 @@ test "write valid empty file" {
     try testing.expectEqual({}, try mp4_writer.writeHeader());
     try testing.expectEqual({}, try mp4_writer.writeTrailer());
 
-    var reader = try Mp4Reader.init(testing.io, testing.allocator, tmp_dir.dir, test_file);
+    const file = try tmp_dir.dir.openFile(testing.io, test_file, .{});
+    defer file.close(testing.io);
+    var buffer: [1024]u8 = undefined;
+    var file_reader = file.reader(testing.io, &buffer);
+    var seek_reader = media.io.SeekableReader.fromFile(&file_reader);
+
+    var reader = try Mp4Reader.init(testing.allocator, &seek_reader);
     defer reader.deinit(testing.allocator);
 
     var iterator = reader.streamIterator();
@@ -288,7 +294,13 @@ test "write valid empty file with streams" {
     try testing.expectEqual({}, try mp4_writer.addStream(&expected_stream2));
     try testing.expectEqual({}, try mp4_writer.writeTrailer());
 
-    var reader = try Mp4Reader.init(testing.io, testing.allocator, tmp_dir.dir, test_file);
+    const file = try tmp_dir.dir.openFile(testing.io, test_file, .{});
+    defer file.close(testing.io);
+    var buffer: [1024]u8 = undefined;
+    var file_reader = file.reader(testing.io, &buffer);
+    var seek_reader = media.io.SeekableReader.fromFile(&file_reader);
+
+    var reader = try Mp4Reader.init(testing.allocator, &seek_reader);
     defer reader.deinit(testing.allocator);
 
     var iterator = reader.streamIterator();
@@ -346,7 +358,13 @@ test "write file" {
 
     try mp4_writer.writeTrailer();
 
-    var reader = try Mp4Reader.init(testing.io, testing.allocator, tmp_dir.dir, test_file);
+    const file = try tmp_dir.dir.openFile(testing.io, test_file, .{});
+    defer file.close(testing.io);
+    var buffer: [1024]u8 = undefined;
+    var file_reader = file.reader(testing.io, &buffer);
+    var seek_reader = media.io.SeekableReader.fromFile(&file_reader);
+
+    var reader = try Mp4Reader.init(testing.allocator, &seek_reader);
     defer reader.deinit(testing.allocator);
 
     var iterator = reader.streamIterator();
@@ -354,14 +372,14 @@ test "write file" {
     try testing.expect(iterator.next() != null);
     try testing.expect(iterator.next() == null);
 
-    var frame_it = try reader.frameIterator(testing.allocator, &.{});
+    var frame_it = try reader.frameIterator(testing.allocator);
     defer frame_it.deinit(testing.allocator);
 
     var idx: usize = 0;
     var video_idx: usize = 0;
     var audio_idx: usize = 0;
     while (idx < 5) : (idx += 1) {
-        var packet = try frame_it.next(testing.allocator);
+        var packet = try frame_it.nextAlloc(testing.allocator);
         try testing.expect(packet != null);
         defer packet.?.deinit(testing.allocator);
 
@@ -384,5 +402,5 @@ test "write file" {
         try testing.expectEqual(1, packet.?.duration.?);
     }
 
-    try testing.expectEqual(null, try frame_it.next(testing.allocator));
+    try testing.expectEqual(null, try frame_it.nextAlloc(testing.allocator));
 }

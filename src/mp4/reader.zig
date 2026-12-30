@@ -4,21 +4,22 @@ const media = @import("media");
 
 const Io = std.Io;
 const Mp4Reader = @This();
+const AllocError = std.mem.Allocator.Error;
+const SeekableReader = media.io.SeekableReader;
 
 pub const Error = error{
-    FileNotFound,
     InvalidFile,
     UnsupportedFile,
-    Unseekable,
-} || std.Io.File.OpenError || box.ReadError;
+    SeekFailed,
+} || box.ReadError;
+
+pub const FrameError = error{SeekFailed} || Io.Reader.Error || AllocError;
 
 pub const StreamIterator = struct {
     traks: []box.Trak,
 
     pub fn init(moov: *const box.Moov) StreamIterator {
-        return StreamIterator{
-            .traks = moov.traks.items,
-        };
+        return StreamIterator{ .traks = moov.traks.items };
     }
 
     pub fn next(self: *StreamIterator) ?media.Stream {
@@ -72,79 +73,62 @@ pub const StreamIterator = struct {
 
 pub const FrameIterator = struct {
     streams: []Stream,
-    reader: Io.File.Reader,
-    buffer: []u8,
+    reader: *SeekableReader,
     min_stream: ?*Stream = null,
 
-    pub fn init(
-        allocator: std.mem.Allocator,
-        io: Io,
-        file: Io.File,
-        moov: *const box.Moov,
-        buffer: []u8,
-    ) !FrameIterator {
-        var streams = try allocator.alloc(Stream, moov.traks.items.len);
-        for (moov.traks.items, 0..) |*trak, i| {
-            streams[i] = .{
+    const Stream = struct {
+        iterator: box.SampleIterator,
+        timescale: u32,
+        id: u32,
+
+        fn sampleOffset(self: *Stream) u64 {
+            if (self.iterator.peek()) |*sample| {
+                return sample.offset;
+            }
+
+            return std.math.maxInt(u64);
+        }
+
+        fn sampleDts(self: *Stream) u64 {
+            if (self.iterator.peek()) |*sample| {
+                return sample.dts;
+            }
+
+            return std.math.maxInt(u64);
+        }
+    };
+
+    pub fn init(allocator: std.mem.Allocator, seek_reader: *SeekableReader, moov: *const box.Moov) AllocError!FrameIterator {
+        const streams = try allocator.alloc(Stream, moov.traks.items.len);
+        for (moov.traks.items, streams) |*trak, *stream| {
+            stream.* = .{
                 .iterator = trak.sampleIterator(),
                 .timescale = trak.timescale(),
                 .id = trak.tkhd.track_id,
             };
         }
 
-        var frame_iterator = FrameIterator{
-            .streams = streams,
-            .reader = undefined,
-            .buffer = buffer,
-        };
-
-        frame_iterator.reader = file.reader(io, frame_iterator.buffer);
+        var frame_iterator = FrameIterator{ .streams = streams, .reader = seek_reader };
         frame_iterator.min_stream = frame_iterator.getMinStream();
         return frame_iterator;
     }
 
-    pub fn next(self: *FrameIterator, media_allocator: std.mem.Allocator) !?media.Packet {
-        if (self.min_stream) |stream| {
-            const sample_metadata = stream.iterator.next().?;
-            var packet = try media.Packet.alloc(media_allocator, sample_metadata.size);
-            errdefer packet.deinit(media_allocator);
-
-            try self.reader.seekTo(sample_metadata.offset);
-            try readFramePayload(&self.reader, &packet);
-
-            packet.dts = @intCast(sample_metadata.dts);
-            packet.pts = @intCast(sample_metadata.pts);
-            packet.duration = sample_metadata.duration;
-            packet.flags.keyframe = sample_metadata.is_sync;
-            packet.stream_id = stream.id;
-
-            self.min_stream = self.getMinStream();
-
-            return packet;
-        }
-
-        return null;
+    pub fn deinit(self: *FrameIterator, allocator: std.mem.Allocator) void {
+        allocator.free(self.streams);
     }
 
-    pub fn peek(self: *FrameIterator, media_allocator: std.mem.Allocator) !?media.Packet {
-        if (self.min_stream) |stream| {
-            const sample_metadata = stream.iterator.peek().?;
-            var packet = try media.Packet.alloc(media_allocator, sample_metadata.size);
-            errdefer packet.deinit(media_allocator);
+    pub fn nextAlloc(self: *FrameIterator, media_allocator: std.mem.Allocator) FrameError!?media.Packet {
+        const stream = self.min_stream orelse return null;
+        const sample = stream.iterator.next().?;
+        const packet = try readSampleAlloc(self.reader, media_allocator, &sample, stream.id);
+        self.min_stream = self.getMinStream();
+        return packet;
+    }
 
-            try self.reader.seekTo(sample_metadata.offset);
-            try readFramePayload(&self.reader, &packet);
-
-            packet.dts = @intCast(sample_metadata.dts);
-            packet.pts = @intCast(sample_metadata.pts);
-            packet.duration = sample_metadata.duration;
-            packet.flags.keyframe = sample_metadata.is_sync;
-            packet.stream_id = stream.id;
-
-            return packet;
-        }
-
-        return null;
+    pub fn peekAlloc(self: *FrameIterator, media_allocator: std.mem.Allocator) FrameError!?media.Packet {
+        const stream = self.min_stream orelse return null;
+        const sample = stream.iterator.peek().?;
+        return try readSampleAlloc(self.reader, media_allocator, &sample, stream.id);
     }
 
     pub fn skip(self: *FrameIterator) void {
@@ -152,10 +136,6 @@ pub const FrameIterator = struct {
             stream.iterator.skip(1);
             self.min_stream = self.getMinStream();
         }
-    }
-
-    pub fn deinit(self: *FrameIterator, allocator: std.mem.Allocator) void {
-        allocator.free(self.streams);
     }
 
     fn getMinStream(self: *FrameIterator) ?*Stream {
@@ -174,54 +154,24 @@ pub const FrameIterator = struct {
     }
 };
 
-const Stream = struct {
-    iterator: box.SampleIterator,
-    timescale: u32,
-    id: u32,
-
-    fn sampleOffset(self: *Stream) u64 {
-        if (self.iterator.peek()) |*sample| {
-            return sample.offset;
-        }
-
-        return std.math.maxInt(u64);
-    }
-
-    fn sampleDts(self: *Stream) u64 {
-        if (self.iterator.peek()) |*sample| {
-            return sample.dts;
-        }
-
-        return std.math.maxInt(u64);
-    }
-};
-
-io: Io,
-file: Io.File,
+reader: *media.io.SeekableReader,
 moov: box.Moov,
-err: ?Io.File.Reader.Error = null,
 
-/// Creates a new mp4 reader.
-pub fn init(io: Io, allocator: std.mem.Allocator, dir: ?Io.Dir, src: []const u8) Error!Mp4Reader {
-    const base_dir = dir orelse Io.Dir.cwd();
-    const file = try base_dir.openFile(io, src, .{ .mode = .read_only });
-
-    var reader = Mp4Reader{
-        .io = io,
-        .file = file,
-        .moov = .{
-            .mvhd = undefined,
-            .traks = .empty,
-        },
-    };
+/// Creates a new mp4 reader and parses the movie metadata.
+///
+/// `seek_reader` must be positioned at the start of the file and is borrowed: it must outlive the
+/// reader and its frame iterators, which all move its position. Its buffer must be able to hold the
+/// largest codec configuration in the file.
+///
+/// On `error.ReadFailed` or `error.SeekFailed`, the cause is available in the underlying reader.
+pub fn init(allocator: std.mem.Allocator, seek_reader: *SeekableReader) Error!Mp4Reader {
+    var reader = Mp4Reader{ .reader = seek_reader, .moov = .empty };
     errdefer reader.deinit(allocator);
-
     try reader.readMoov(allocator);
     return reader;
 }
 
 pub fn deinit(self: *Mp4Reader, allocator: std.mem.Allocator) void {
-    self.file.close(self.io);
     self.moov.deinit(allocator);
 }
 
@@ -235,9 +185,9 @@ pub fn streamIterator(self: *const Mp4Reader) StreamIterator {
 /// Read a single frame from the specified stream and frame index. Returns null if the stream or frame is not found.
 ///
 /// This is a slow operation that seeks to the frame's offset and reads it. For better performance, use `frameIterator` to read frames sequentially.
-pub fn readFrame(self: *Mp4Reader, media_allocator: std.mem.Allocator, stream_id: u32, frame_idx: usize) !?media.Packet {
+pub fn readFrameAlloc(mp4_reader: *Mp4Reader, media_allocator: std.mem.Allocator, stream_id: u32, frame_idx: usize) FrameError!?media.Packet {
     var maybe_trak: ?*const box.Trak = null;
-    for (self.moov.traks.items) |*in_trak| if (in_trak.tkhd.track_id == stream_id) {
+    for (mp4_reader.moov.traks.items) |*in_trak| if (in_trak.tkhd.track_id == stream_id) {
         maybe_trak = in_trak;
         break;
     };
@@ -247,20 +197,7 @@ pub fn readFrame(self: *Mp4Reader, media_allocator: std.mem.Allocator, stream_id
         iterator.skip(@intCast(frame_idx));
 
         if (iterator.next()) |*sample| {
-            var packet = try media.Packet.alloc(media_allocator, sample.size);
-            errdefer packet.deinit(media_allocator);
-
-            var reader = self.file.reader(self.io, &.{});
-            try reader.seekTo(sample.offset);
-            try readFramePayload(&reader, &packet);
-
-            packet.dts = @intCast(sample.dts);
-            packet.pts = @intCast(sample.pts);
-            packet.duration = sample.duration;
-            packet.flags.keyframe = sample.is_sync;
-            packet.stream_id = stream_id;
-
-            return packet;
+            return try readSampleAlloc(mp4_reader.reader, media_allocator, sample, stream_id);
         }
     }
 
@@ -268,37 +205,26 @@ pub fn readFrame(self: *Mp4Reader, media_allocator: std.mem.Allocator, stream_id
 }
 
 /// Creates an iterator that reads frames sequentially from all streams. Frames are sorted in decoding order (based on DTS).
-pub fn frameIterator(self: *Mp4Reader, allocator: std.mem.Allocator, buffer: []u8) !FrameIterator {
-    return try FrameIterator.init(
-        allocator,
-        self.io,
-        self.file,
-        &self.moov,
-        buffer,
-    );
+///
+/// The iterator reads through the same `SeekableReader` as the mp4 reader. It seeks before each frame,
+/// so it can be interleaved with `readFrame` and other iterators.
+pub fn frameIterator(mp4_reader: *Mp4Reader, allocator: std.mem.Allocator) std.mem.Allocator.Error!FrameIterator {
+    return .init(allocator, mp4_reader.reader, &mp4_reader.moov);
 }
 
 fn readMoov(self: *Mp4Reader, allocator: std.mem.Allocator) !void {
-    var buffer: [1024]u8 = undefined;
-    var reader = self.file.reader(self.io, &buffer);
-
     var moov_found: bool = false;
+    const reader = self.reader.reader;
 
     while (true) {
-        const header = try box.Header.parse(&reader.interface);
+        const header = try box.Header.parse(reader);
         switch (header.type) {
             .moov => {
-                self.moov = box.Moov.parse(allocator, header, &reader.interface) catch |err| switch (err) {
-                    error.ReadFailed => {
-                        self.err = reader.err;
-                        return error.ReadFailed;
-                    },
-                    else => |e| return e,
-                };
+                self.moov = try box.Moov.parse(allocator, header, reader);
                 moov_found = true;
                 break;
             },
-            else => try reader.seekBy(@intCast(header.payloadSize())),
+            else => try self.reader.seekBy(@intCast(header.payloadSize())),
         }
     }
 
@@ -306,14 +232,25 @@ fn readMoov(self: *Mp4Reader, allocator: std.mem.Allocator) !void {
     if (self.moov.mvex != null) return error.UnsupportedFile;
 }
 
-fn readFramePayload(reader: *Io.File.Reader, packet: *media.Packet) !void {
-    reader.interface.readSliceAll(packet.mutableData().?) catch |err| switch (err) {
-        error.ReadFailed => {
-            reader.err = reader.err;
-            return error.ReadFailed;
-        },
-        else => |e| return e,
-    };
+fn readSampleAlloc(
+    seek_reader: *SeekableReader,
+    media_allocator: std.mem.Allocator,
+    sample: *const box.SampleMetadata,
+    stream_id: u32,
+) FrameError!media.Packet {
+    var packet = try media.Packet.alloc(media_allocator, sample.size);
+    errdefer packet.deinit(media_allocator);
+
+    try seek_reader.seekTo(sample.offset);
+    try seek_reader.reader.readSliceAll(packet.mutableData().?);
+
+    packet.dts = @intCast(sample.dts);
+    packet.pts = @intCast(sample.pts);
+    packet.duration = sample.duration;
+    packet.flags.keyframe = sample.is_sync;
+    packet.stream_id = stream_id;
+
+    return packet;
 }
 
 const testing = std.testing;
@@ -322,35 +259,48 @@ fn openFixture(allocator: std.mem.Allocator, io: Io, name: []const u8) ![:0]u8 {
     return try Io.Dir.cwd().realPathFileAlloc(io, name, allocator);
 }
 
+const FileReader = struct {
+    reader: Io.File.Reader,
+    seek_reader: media.io.SeekableReader,
+    mp4_reader: Mp4Reader,
+
+    fn init(file_reader: *FileReader, io: Io, allocator: std.mem.Allocator, path: []const u8, buffer: []u8) !void {
+        var file = try Io.Dir.cwd().openFile(io, path, .{ .mode = .read_only });
+        errdefer file.close(io);
+        file_reader.reader = file.reader(io, buffer);
+        file_reader.seek_reader = media.io.SeekableReader.fromFile(&file_reader.reader);
+        file_reader.mp4_reader = try .init(allocator, &file_reader.seek_reader);
+    }
+
+    fn deinit(file_reader: *FileReader, io: Io, allocator: std.mem.Allocator) void {
+        file_reader.mp4_reader.deinit(allocator);
+        file_reader.reader.file.close(io);
+    }
+};
+
 test "Mp4Reader: init parses moov and deinit releases memory" {
     const allocator = testing.allocator;
     const io = testing.io;
 
-    var reader = try Mp4Reader.init(io, allocator, null, "fixtures/sample.mp4");
-    defer reader.deinit(allocator);
+    var buffer: [1024]u8 = undefined;
+    var file_reader: FileReader = undefined;
+    try file_reader.init(io, allocator, "fixtures/sample.mp4", &buffer);
+    defer file_reader.deinit(io, allocator);
 
-    try testing.expectEqual(1000, reader.moov.mvhd.timescale);
-    try testing.expectEqual(2, reader.moov.traks.items.len);
-}
-
-test "Mp4Reader: init returns FileNotFound for missing file" {
-    const allocator = testing.allocator;
-    const io = testing.io;
-
-    try testing.expectError(
-        error.FileNotFound,
-        Mp4Reader.init(io, allocator, null, "/nonexistent/path/does_not_exist.mp4"),
-    );
+    try testing.expectEqual(1000, file_reader.mp4_reader.moov.mvhd.timescale);
+    try testing.expectEqual(2, file_reader.mp4_reader.moov.traks.items.len);
 }
 
 test "Mp4Reader: streamIterator yields video then audio then null" {
     const allocator = testing.allocator;
     const io = testing.io;
 
-    var reader = try Mp4Reader.init(io, allocator, null, "fixtures/sample.mp4");
-    defer reader.deinit(allocator);
+    var buffer: [1024]u8 = undefined;
+    var file_reader: FileReader = undefined;
+    try file_reader.init(io, allocator, "fixtures/sample.mp4", &buffer);
+    defer file_reader.deinit(io, allocator);
 
-    var it = reader.streamIterator();
+    var it = file_reader.mp4_reader.streamIterator();
 
     const video = it.next().?;
     try testing.expectEqual(media.MediaType.video, video.mediaType());
@@ -376,10 +326,12 @@ test "Mp4Reader: readFrame returns first video keyframe" {
     const allocator = testing.allocator;
     const io = testing.io;
 
-    var reader = try Mp4Reader.init(io, allocator, null, "fixtures/sample.mp4");
-    defer reader.deinit(allocator);
+    var buffer: [1024]u8 = undefined;
+    var file_reader: FileReader = undefined;
+    try file_reader.init(io, allocator, "fixtures/sample.mp4", &buffer);
+    defer file_reader.deinit(io, allocator);
 
-    var packet = (try reader.readFrame(allocator, 1, 0)).?;
+    var packet = (try file_reader.mp4_reader.readFrameAlloc(allocator, 1, 0)).?;
     defer packet.deinit(allocator);
 
     try testing.expectEqual(4454, packet.data.len);
@@ -394,10 +346,12 @@ test "Mp4Reader: readFrame reads middle video frame at correct offset" {
     const allocator = testing.allocator;
     const io = testing.io;
 
-    var reader = try Mp4Reader.init(io, allocator, null, "fixtures/sample.mp4");
-    defer reader.deinit(allocator);
+    var buffer: [1024]u8 = undefined;
+    var file_reader: FileReader = undefined;
+    try file_reader.init(io, allocator, "fixtures/sample.mp4", &buffer);
+    defer file_reader.deinit(io, allocator);
 
-    var packet = (try reader.readFrame(allocator, 1, 1)).?;
+    var packet = (try file_reader.mp4_reader.readFrameAlloc(allocator, 1, 1)).?;
     defer packet.deinit(allocator);
 
     try testing.expectEqual(400, packet.data.len);
@@ -409,10 +363,12 @@ test "Mp4Reader: readFrame reads first audio frame" {
     const allocator = testing.allocator;
     const io = testing.io;
 
-    var reader = try Mp4Reader.init(io, allocator, null, "fixtures/sample.mp4");
-    defer reader.deinit(allocator);
+    var buffer: [1024]u8 = undefined;
+    var file_reader: FileReader = undefined;
+    try file_reader.init(io, allocator, "fixtures/sample.mp4", &buffer);
+    defer file_reader.deinit(io, allocator);
 
-    var packet = (try reader.readFrame(allocator, 2, 0)).?;
+    var packet = (try file_reader.mp4_reader.readFrameAlloc(allocator, 2, 0)).?;
     defer packet.deinit(allocator);
 
     try testing.expectEqual(192, packet.data.len);
@@ -423,31 +379,36 @@ test "Mp4Reader: readFrame returns null for unknown stream id" {
     const allocator = testing.allocator;
     const io = testing.io;
 
-    var reader = try Mp4Reader.init(io, allocator, null, "fixtures/sample.mp4");
-    defer reader.deinit(allocator);
+    var buffer: [1024]u8 = undefined;
+    var file_reader: FileReader = undefined;
+    try file_reader.init(io, allocator, "fixtures/sample.mp4", &buffer);
+    defer file_reader.deinit(io, allocator);
 
-    try testing.expectEqual(null, try reader.readFrame(allocator, 999, 0));
+    try testing.expectEqual(null, try file_reader.mp4_reader.readFrameAlloc(allocator, 999, 0));
 }
 
 test "Mp4Reader: readFrame returns null for out-of-range frame index" {
     const allocator = testing.allocator;
     const io = testing.io;
 
-    var reader = try Mp4Reader.init(io, allocator, null, "fixtures/sample.mp4");
-    defer reader.deinit(allocator);
+    var buffer: [1024]u8 = undefined;
+    var file_reader: FileReader = undefined;
+    try file_reader.init(io, allocator, "fixtures/sample.mp4", &buffer);
+    defer file_reader.deinit(io, allocator);
 
-    try testing.expectEqual(null, reader.readFrame(allocator, 1, 999));
+    try testing.expectEqual(null, try file_reader.mp4_reader.readFrameAlloc(allocator, 1, 999));
 }
 
 test "Mp4Reader: frameIterator yields all frames across streams" {
     const allocator = testing.allocator;
     const io = testing.io;
 
-    var reader = try Mp4Reader.init(io, allocator, null, "fixtures/sample.mp4");
-    defer reader.deinit(allocator);
-
     var buffer: [1024]u8 = undefined;
-    var it = try reader.frameIterator(allocator, &buffer);
+    var file_reader: FileReader = undefined;
+    try file_reader.init(io, allocator, "fixtures/sample.mp4", &buffer);
+    defer file_reader.deinit(io, allocator);
+
+    var it = try file_reader.mp4_reader.frameIterator(allocator);
     defer it.deinit(allocator);
 
     var video_count: usize = 0;
@@ -456,7 +417,7 @@ test "Mp4Reader: frameIterator yields all frames across streams" {
     var first_packet_size: usize = 0;
     var first_seen = false;
 
-    while (try it.next(allocator)) |p| {
+    while (try it.nextAlloc(allocator)) |p| {
         var packet = p;
         defer packet.deinit(allocator);
 
@@ -478,21 +439,53 @@ test "Mp4Reader: frameIterator exhausted returns null" {
     const allocator = testing.allocator;
     const io = testing.io;
 
-    var reader = try Mp4Reader.init(io, allocator, null, "fixtures/sample.mp4");
-    defer reader.deinit(allocator);
-
     var buffer: [1024]u8 = undefined;
-    var it = try reader.frameIterator(allocator, &buffer);
+    var file_reader: FileReader = undefined;
+    try file_reader.init(io, allocator, "fixtures/sample.mp4", &buffer);
+    defer file_reader.deinit(io, allocator);
+
+    var it = try file_reader.mp4_reader.frameIterator(allocator);
     defer it.deinit(allocator);
 
     var drained: usize = 0;
-    while (try it.next(allocator)) |p| {
+    while (try it.nextAlloc(allocator)) |p| {
         var packet = p;
         defer packet.deinit(allocator);
         drained += 1;
     }
 
     try testing.expectEqual(17, drained);
-    try testing.expectEqual(null, try it.next(allocator));
-    try testing.expectEqual(null, try it.next(allocator));
+    try testing.expectEqual(null, try it.nextAlloc(allocator));
+    try testing.expectEqual(null, try it.nextAlloc(allocator));
+}
+
+test "Mp4Reader: frameIterator peek and interleaved readFrame do not disturb iteration" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    var buffer: [1024]u8 = undefined;
+    var file_reader: FileReader = undefined;
+    try file_reader.init(io, allocator, "fixtures/sample.mp4", &buffer);
+    defer file_reader.deinit(io, allocator);
+
+    var it = try file_reader.mp4_reader.frameIterator(allocator);
+    defer it.deinit(allocator);
+
+    var count: usize = 0;
+    while (try it.peekAlloc(allocator)) |p| : (count += 1) {
+        var peeked = p;
+        defer peeked.deinit(allocator);
+
+        var other = (try file_reader.mp4_reader.readFrameAlloc(allocator, 1, 4)).?;
+        defer other.deinit(allocator);
+
+        var packet = (try it.nextAlloc(allocator)).?;
+        defer packet.deinit(allocator);
+
+        try testing.expectEqual(peeked.stream_id, packet.stream_id);
+        try testing.expectEqual(peeked.dts, packet.dts);
+        try testing.expectEqualSlices(u8, peeked.data, packet.data);
+    }
+
+    try testing.expectEqual(17, count);
 }

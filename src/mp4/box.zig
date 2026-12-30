@@ -194,6 +194,12 @@ pub const Moov = struct {
     traks: std.ArrayList(Trak),
     mvex: ?Mvex = null,
 
+    pub const empty = Moov{
+        .mvhd = Mvhd{ .version = 0, .timescale = 0 },
+        .traks = .empty,
+        .mvex = null,
+    };
+
     pub fn size(self: *const Moov) usize {
         const mvex_size = if (self.mvex) |*box| box.size() else 0;
         var traks_size: usize = 0;
