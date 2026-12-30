@@ -1,11 +1,12 @@
+//! This example shows how to read an MP4 file and write it back to disk in Annex B format,
+//! which is a common format for H.264/H.265 video streams.
+
 const std = @import("std");
 const mp4 = @import("formats").mp4;
 const media = @import("media");
 
 const Box = mp4.Box;
 
-/// This example shows how to read an MP4 file and write it back to disk in Annex B format, which is a common format for H.264/H.265 video streams.
-/// The code reads the MP4 file, extracts the video track, and writes the video data in Annex B format to a new file.
 pub fn main(init: std.process.Init) !void {
     var args_iterator = init.minimal.args.iterate();
     defer args_iterator.deinit();
@@ -18,12 +19,19 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
-    var reader = try mp4.Reader.init(init.io, init.gpa, null, source.?);
-    defer reader.deinit(init.gpa);
+    const in_file = try std.Io.Dir.cwd().openFile(init.io, source.?, .{});
+    defer in_file.close(init.io);
+
+    var read_buffer: [4096]u8 = undefined;
+    var file_reader = in_file.reader(init.io, &read_buffer);
+    var seek_reader = media.io.SeekableReader.fromFile(&file_reader);
+
+    var mpr_reader = try mp4.Reader.init(init.gpa, &seek_reader);
+    defer mpr_reader.deinit(init.gpa);
 
     // Get the video track id
     var video_stream: ?media.Stream = null;
-    var stream_iterator = reader.streamIterator();
+    var stream_iterator = mpr_reader.streamIterator();
     while (stream_iterator.next()) |stream| if (stream.mediaType() == .video and (stream.codec == .h264 or stream.codec == .h265)) {
         video_stream = stream;
         break;
@@ -72,11 +80,10 @@ pub fn main(init: std.process.Init) !void {
         else => {},
     }
 
-    var buffer: [4096]u8 = undefined;
-    var iterator = try reader.frameIterator(init.gpa, &buffer);
+    var iterator = try mpr_reader.frameIterator(init.gpa);
     defer iterator.deinit(init.gpa);
     while (true) {
-        const maybe_packet = try iterator.next(init.gpa);
+        const maybe_packet = try iterator.nextAlloc(init.gpa);
         if (maybe_packet == null) break;
 
         var packet = maybe_packet.?;
@@ -96,5 +103,6 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
+    try file_writer.interface.flush();
     std.log.info("Done writing file", .{});
 }

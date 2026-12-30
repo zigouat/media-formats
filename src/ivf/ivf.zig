@@ -128,6 +128,7 @@ pub const Reader = struct {
         }
 
         var packet = try media.Packet.alloc(allocator, size);
+        errdefer packet.deinit(allocator);
         const buffer = packet.mutableData().?;
         try ivf_reader.reader.readSliceAll(buffer);
         packet.dts = @bitCast(timestamp);
