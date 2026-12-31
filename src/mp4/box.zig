@@ -560,8 +560,12 @@ pub const Tkhd = struct {
     modification_time: u64 = 0,
     track_id: u32,
     duration: u64 = 0,
+    volume: u16 = 0,
     width: u16,
     height: u16,
+
+    // track_enabled + track_in_movie: players ignore the tracks that are not enabled.
+    const flags = 0x000003;
 
     pub const empty = Tkhd{
         .version = 0,
@@ -610,7 +614,9 @@ pub const Tkhd = struct {
             tkhd.duration = try reader.takeInt(u32, .big);
         }
 
-        _ = try reader.discard(.limited(16 + @sizeOf(@TypeOf(unity_matrix)))); // reserved + matrix
+        try reader.discardAll(12); // reserved + layer + alternate_group
+        tkhd.volume = try reader.takeInt(u16, .big);
+        try reader.discardAll(2 + @sizeOf(@TypeOf(unity_matrix))); // reserved + matrix
         tkhd.width = @intCast(try reader.takeInt(u32, .big) >> 16);
         tkhd.height = @intCast(try reader.takeInt(u32, .big) >> 16);
 
@@ -621,7 +627,7 @@ pub const Tkhd = struct {
         const header = Header.new(.tkhd, self.size());
         try header.write(writer);
         try writer.writeByte(self.version);
-        try writer.writeInt(u24, 0, .big); // flags
+        try writer.writeInt(u24, flags, .big);
 
         if (self.version == 1) {
             try writer.writeInt(u64, self.creation_time, .big);
@@ -637,8 +643,10 @@ pub const Tkhd = struct {
             try writer.writeInt(u32, @intCast(self.duration), .big);
         }
 
-        const reserved: [16]u8 = @splat(0);
-        _ = try writer.writeAll(&reserved); // reserved
+        const reserved: [12]u8 = @splat(0);
+        try writer.writeAll(&reserved); // reserved + layer + alternate_group
+        try writer.writeInt(u16, self.volume, .big);
+        try writer.writeInt(u16, 0, .big); // reserved
 
         try writer.writeSliceEndian(u32, &unity_matrix, .big);
 
@@ -706,7 +714,7 @@ pub const Mdhd = struct {
         return .{
             .timescale = timescale,
             .duration = 0,
-            .language = [_]u8{ 'u', 'n', 'd' },
+            .language = "und".*,
             .version = 0,
         };
     }
@@ -1025,7 +1033,7 @@ pub const Vmhd = struct {
     pub fn write(self: *const Vmhd, writer: *std.Io.Writer) WriteError!void {
         const header = Header.new(.vmhd, self.size());
         try header.write(writer);
-        try writer.writeInt(u32, 0, .big); // flags
+        try writer.writeInt(u32, 1, .big); // version + flags (always 1 for this box)
         try writer.writeInt(u16, 0, .big); // graphicsmode
         try writer.writeSliceEndian(u16, &[_]u16{ 0, 0, 0 }, .big);
     }
@@ -3806,6 +3814,7 @@ test "Tkhd: serialize-parse v1" {
         .modification_time = 2,
         .track_id = 5,
         .duration = 3000,
+        .volume = 0x0100,
         .width = 1920,
         .height = 1080,
     };
@@ -3821,6 +3830,17 @@ test "Tkhd: serialize-parse v1" {
     const tkhd2 = try Tkhd.parse(&reader, header);
 
     try std.testing.expect(std.meta.eql(tkhd, tkhd2));
+}
+
+test "Vmhd: write" {
+    const vmhd: Vmhd = .{};
+
+    var buffer: [20]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    try vmhd.write(&writer);
+
+    const expected = [_]u8{ 0, 0, 0, 20, 'v', 'm', 'h', 'd', 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0 };
+    try std.testing.expectEqualSlices(u8, &expected, writer.buffered());
 }
 
 test "Mdhd: serialize-parse v0" {
