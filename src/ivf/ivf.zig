@@ -6,58 +6,62 @@ const media = @import("media");
 
 const Io = std.Io;
 
-const max_frame_size = 5 * 1024 * 1024; // 5 MB
+const header_size = 32;
+const header_signature = "DKIF";
+const max_frame_size = 10 * 1024 * 1024; // 10 MiB
+
+const FourCC = enum(u32) {
+    vp8 = 0x56503830,
+    vp9 = 0x56503930,
+    av1 = 0x41563130,
+    _,
+};
 
 const Header = struct {
-    signature: [4]u8,
     version: u16,
-    length: u16,
-    codec_fourcc: u32,
+    fourcc: FourCC,
     width: u16,
     height: u16,
-    timebase_den: u32,
-    timebase_num: u32,
-    nb_frames: u32,
-    _unused: u32 = 0,
+    time_base: media.Rational,
+    num_frames: u32,
 
     fn parse(reader: *Io.Reader) !Header {
         var header: Header = undefined;
-        header.signature = (try reader.takeArray(4)).*;
-        if (!std.mem.eql(u8, &header.signature, "DKIF")) {
+        const signature = try reader.takeArray(4);
+        if (!std.mem.eql(u8, signature, header_signature)) {
             return error.InvalidSignature;
         }
 
         header.version = try reader.takeInt(u16, .little);
-        header.length = try reader.takeInt(u16, .little);
-        header.codec_fourcc = try reader.takeInt(u32, .big);
+        try reader.discardAll(2); // length
+        header.fourcc = try reader.takeEnumNonexhaustive(FourCC, .big);
         header.width = try reader.takeInt(u16, .little);
         header.height = try reader.takeInt(u16, .little);
-        header.timebase_den = try reader.takeInt(u32, .little);
-        header.timebase_num = try reader.takeInt(u32, .little);
-        header.nb_frames = try reader.takeInt(u32, .little);
-        header._unused = try reader.takeInt(u32, .little);
-
+        header.time_base.den = try reader.takeInt(u32, .little);
+        header.time_base.num = try reader.takeInt(u32, .little);
+        header.num_frames = try reader.takeInt(u32, .little);
+        try reader.discardAll(4); // unused
         return header;
     }
 
     fn write(header: *const Header, w: *Io.Writer) !void {
-        try w.writeAll(&header.signature);
+        try w.writeAll(header_signature);
         try w.writeInt(u16, header.version, .little);
-        try w.writeInt(u16, header.length, .little);
-        try w.writeInt(u32, header.codec_fourcc, .big);
+        try w.writeInt(u16, header_size, .little);
+        try w.writeInt(u32, @backingInt(header.fourcc), .big);
         try w.writeInt(u16, header.width, .little);
         try w.writeInt(u16, header.height, .little);
-        try w.writeInt(u32, header.timebase_den, .little);
-        try w.writeInt(u32, header.timebase_num, .little);
-        try w.writeInt(u32, header.nb_frames, .little);
-        try w.writeInt(u32, header._unused, .little);
+        try w.writeInt(u32, @intCast(header.time_base.den), .little);
+        try w.writeInt(u32, @intCast(header.time_base.num), .little);
+        try w.writeInt(u32, header.num_frames, .little);
+        try w.writeInt(u32, 0, .little); // unused
     }
 
     fn toStream(header: *const Header) media.Stream {
-        const codec: media.Codec = switch (header.codec_fourcc) {
-            0x56503830 => .vp8, // 'VP80'
-            0x56503930 => .vp9, // 'VP90'
-            0x41563130 => .av1, // 'AV10'
+        const codec: media.Codec = switch (header.fourcc) {
+            .vp8 => .vp8,
+            .vp9 => .vp9,
+            .av1 => .av1,
             else => .unknown,
         };
 
@@ -65,27 +69,24 @@ const Header = struct {
             .id = 1,
             .codec = codec,
             .config = .{ .video = .{ .width = header.width, .height = header.height } },
-            .time_base = .{ .num = header.timebase_num, .den = header.timebase_den },
-            .nb_frames = header.nb_frames,
+            .time_base = header.time_base,
+            .nb_frames = header.num_frames,
         };
     }
 
     fn fromStream(stream: *const media.Stream) Header {
         return .{
-            .signature = "DKIF".*,
             .version = 0,
-            .length = 32,
-            .codec_fourcc = switch (stream.codec) {
-                .vp8 => 0x56503830, // 'VP80'
-                .vp9 => 0x56503930, // 'VP90'
-                .av1 => 0x41563130, // 'AV10'
-                else => 0,
+            .fourcc = switch (stream.codec) {
+                .vp8 => FourCC.vp8,
+                .vp9 => FourCC.vp9,
+                .av1 => FourCC.av1,
+                else => @fromBackingInt(0),
             },
             .width = @intCast(stream.config.video.width),
             .height = @intCast(stream.config.video.height),
-            .timebase_den = @intCast(stream.time_base.den),
-            .timebase_num = @intCast(stream.time_base.num),
-            .nb_frames = @intCast(stream.nb_frames),
+            .time_base = stream.time_base,
+            .num_frames = @intCast(stream.nb_frames),
         };
     }
 };
@@ -100,11 +101,6 @@ pub const Reader = struct {
         InvalidSignature,
     } || Io.Reader.Error;
 
-    pub const ReadError = error{
-        /// The frame size is larger than the maximum allowed size.
-        FrameTooLarge,
-    } || Io.Reader.Error || std.mem.Allocator.Error;
-
     pub fn init(reader: *Io.Reader) Error!Reader {
         var ivf_reader: Reader = undefined;
         ivf_reader.stream = (try Header.parse(reader)).toStream();
@@ -112,20 +108,44 @@ pub const Reader = struct {
         return ivf_reader;
     }
 
+    pub const NextError = error{
+        /// The provided buffer is too small to hold the next frame.
+        BufferTooSmall,
+    } || Io.Reader.Error;
+
+    /// Reads the next frame into the provided buffer.
+    pub fn next(ivf_reader: *Reader, buffer: []u8) NextError!?media.Packet {
+        const size = ivf_reader.reader.peekInt(u32, .little) catch |err| switch (err) {
+            error.EndOfStream => return null,
+            else => |e| return e,
+        };
+        if (size > buffer.len) return error.BufferTooSmall;
+        ivf_reader.reader.toss(4);
+        const timestamp = try ivf_reader.reader.takeInt(u64, .little);
+        try ivf_reader.reader.readSliceAll(buffer[0..size]);
+        var packet = media.Packet.fromSlice(buffer[0..size]);
+        packet.dts = @bitCast(timestamp);
+        packet.pts = @bitCast(timestamp);
+        packet.stream_id = ivf_reader.stream.id;
+        return packet;
+    }
+
+    pub const NextAllocError = error{
+        /// The frame size is larger than the maximum allowed size.
+        FrameTooLarge,
+    } || Io.Reader.Error || std.mem.Allocator.Error;
+
     /// Gets the next frame from the stream.
     ///
     /// Note that the returned packet doesn't have a duration.
-    pub fn next(ivf_reader: *Reader, allocator: std.mem.Allocator) ReadError!?media.Packet {
+    pub fn nextAlloc(ivf_reader: *Reader, allocator: std.mem.Allocator) NextAllocError!?media.Packet {
         const size = ivf_reader.reader.takeInt(u32, .little) catch |err| switch (err) {
             error.EndOfStream => return null,
             else => |e| return e,
         };
+        if (size > max_frame_size) return error.FrameTooLarge;
 
         const timestamp = try ivf_reader.reader.takeInt(u64, .little);
-        if (size > max_frame_size) {
-            @branchHint(.cold);
-            return error.FrameTooLarge;
-        }
 
         var packet = try media.Packet.alloc(allocator, size);
         errdefer packet.deinit(allocator);
@@ -188,17 +208,14 @@ test "Header: parse" {
     };
 
     var reader = Io.Reader.fixed(&header);
-    var parsed_header = try Header.parse(&reader);
+    const parsed_header = try Header.parse(&reader);
 
-    try testing.expectEqualStrings("DKIF", &parsed_header.signature);
     try testing.expect(parsed_header.version == 0);
-    try testing.expect(parsed_header.length == 32);
-    try testing.expectEqual(0x56503830, parsed_header.codec_fourcc); //VP80
+    try testing.expectEqual(.vp8, parsed_header.fourcc); //VP80
     try testing.expect(parsed_header.width == 1920);
     try testing.expect(parsed_header.height == 816);
-    try testing.expectEqual(1, parsed_header.timebase_num);
-    try testing.expectEqual(25, parsed_header.timebase_den);
-    try testing.expectEqual(1008, parsed_header.nb_frames);
+    try testing.expectEqual(media.Rational.ofDen(25), parsed_header.time_base);
+    try testing.expectEqual(1008, parsed_header.num_frames);
 }
 
 test "Header: wrong signature" {
@@ -216,15 +233,12 @@ test "Header: write" {
     };
 
     const header: Header = .{
-        .signature = "DKIF".*,
         .version = 0,
-        .length = 32,
-        .codec_fourcc = 0x56503830, // VP80
+        .fourcc = .vp8,
         .width = 1920,
         .height = 816,
-        .timebase_den = 25,
-        .timebase_num = 1,
-        .nb_frames = 1008,
+        .time_base = .ofDen(25),
+        .num_frames = 1008,
     };
 
     var dest: [1024]u8 = undefined;
@@ -235,15 +249,12 @@ test "Header: write" {
 
 test "Header: toStream" {
     const header = Header{
-        .signature = "DKIF".*,
         .version = 0,
-        .length = 32,
-        .codec_fourcc = 0x56503830, // VP80
+        .fourcc = .vp8,
         .width = 1920,
         .height = 1080,
-        .timebase_den = 25,
-        .timebase_num = 1,
-        .nb_frames = 1008,
+        .time_base = .ofDen(25),
+        .num_frames = 1008,
     };
 
     const stream = header.toStream();
@@ -256,16 +267,10 @@ test "Header: toStream" {
 }
 
 test "Reader: read all frames" {
-    var fs = try std.Io.Dir.cwd().openFile(testing.io, "fixtures/ivf/test_vp8_10.ivf", .{ .mode = .read_only });
+    var fs = try std.Io.Dir.cwd().openFile(testing.io, "fixtures/ivf/test_vp8_10.ivf", .{
+        .mode = .read_only,
+    });
     defer fs.close(testing.io);
-
-    var buffer: [1024]u8 = @splat(0);
-    var reader = fs.readerStreaming(testing.io, &buffer);
-    var ivf_reader = try Reader.init(&reader.interface);
-
-    try testing.expectEqual(320, ivf_reader.stream.config.video.width);
-    try testing.expectEqual(240, ivf_reader.stream.config.video.height);
-    try testing.expectEqual(10, ivf_reader.stream.nb_frames);
 
     const expected = [_]struct { i64, u64 }{
         .{ 0, 4756 },
@@ -280,15 +285,66 @@ test "Reader: read all frames" {
         .{ 9, 910 },
     };
 
-    for (expected) |exp| {
-        var packet = (try ivf_reader.next(testing.allocator)).?;
-        defer packet.deinit(testing.allocator);
+    var buffer: [1024]u8 = @splat(0);
+    {
+        var reader = fs.reader(testing.io, &buffer);
+        var ivf_reader = try Reader.init(&reader.interface);
 
-        try testing.expectEqual(exp.@"0", packet.pts);
-        try testing.expectEqual(exp.@"1", packet.data.len);
+        try testing.expectEqual(320, ivf_reader.stream.config.video.width);
+        try testing.expectEqual(240, ivf_reader.stream.config.video.height);
+        try testing.expectEqual(10, ivf_reader.stream.nb_frames);
+
+        for (expected) |exp| {
+            var packet = (try ivf_reader.nextAlloc(testing.allocator)).?;
+            defer packet.deinit(testing.allocator);
+
+            try testing.expectEqual(exp.@"0", packet.pts);
+            try testing.expectEqual(exp.@"1", packet.data.len);
+        }
+
+        try testing.expect(try ivf_reader.nextAlloc(testing.allocator) == null);
     }
 
-    try testing.expect(try ivf_reader.next(testing.allocator) == null);
+    {
+        var reader = fs.reader(testing.io, &buffer);
+        var ivf_reader = try Reader.init(&reader.interface);
+
+        try testing.expectEqual(320, ivf_reader.stream.config.video.width);
+        try testing.expectEqual(240, ivf_reader.stream.config.video.height);
+        try testing.expectEqual(10, ivf_reader.stream.nb_frames);
+
+        var packet_buffer: [64 * 1024]u8 = undefined;
+        for (expected) |exp| {
+            const packet = (try ivf_reader.next(&packet_buffer)).?;
+            try testing.expectEqual(exp.@"0", packet.pts);
+            try testing.expectEqual(exp.@"1", packet.data.len);
+        }
+
+        try testing.expect(try ivf_reader.next(&packet_buffer) == null);
+    }
+}
+
+test "Reader: next returns error if buffer is small" {
+    var fs = try std.Io.Dir.cwd().openFile(testing.io, "fixtures/ivf/test_vp8_10.ivf", .{
+        .mode = .read_only,
+    });
+    defer fs.close(testing.io);
+
+    const expected = [_]struct { i64, u64 }{.{ 0, 4756 }};
+
+    var buffer: [1024]u8 = @splat(0);
+    var reader = fs.reader(testing.io, &buffer);
+    var ivf_reader = try Reader.init(&reader.interface);
+
+    try testing.expectEqual(320, ivf_reader.stream.config.video.width);
+    try testing.expectEqual(240, ivf_reader.stream.config.video.height);
+    try testing.expectEqual(10, ivf_reader.stream.nb_frames);
+
+    var packet_buffer: [64 * 1024]u8 = undefined;
+    try testing.expectError(error.BufferTooSmall, ivf_reader.next(packet_buffer[0..100]));
+    const packet = (try ivf_reader.next(&packet_buffer)).?;
+    try testing.expectEqual(expected[0].@"0", packet.pts);
+    try testing.expectEqual(expected[0].@"1", packet.data.len);
 }
 
 test "Writer: write and read back" {
@@ -309,7 +365,7 @@ test "Writer: write and read back" {
     try writer.writeHeader(&ivf_reader.stream);
 
     while (true) {
-        var packet = try ivf_reader.next(testing.allocator);
+        var packet = try ivf_reader.nextAlloc(testing.allocator);
         if (packet == null) break;
         defer packet.?.deinit(testing.allocator);
 
