@@ -24,7 +24,7 @@ pub fn main(init: std.process.Init) !void {
 
     var read_buffer: [4096]u8 = undefined;
     var file_reader = in_file.reader(init.io, &read_buffer);
-    var seek_reader = media.io.SeekableReader.fromFile(&file_reader);
+    var seek_reader = media.io.SeekableReader.fromFileReader(&file_reader);
 
     var mpr_reader = try mp4.Reader.init(init.gpa, &seek_reader);
     defer mpr_reader.deinit(init.gpa);

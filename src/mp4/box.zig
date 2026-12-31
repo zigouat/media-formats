@@ -1168,7 +1168,7 @@ pub const Stbl = struct {
         try self.stts.addDelta(allocator, sample.duration);
         try self.stsz.addSample(allocator, sample.size);
 
-        const offset: i32 = @intCast(@as(i128, sample.pts) - @as(i128, sample.dts));
+        const offset: i32 = @intCast(@as(i64, @bitCast(sample.pts -% sample.dts)));
         if (self.ctts) |*ctts| {
             if (offset < 0) ctts.version = 1;
             try ctts.addDelta(allocator, @bitCast(offset));
@@ -3882,6 +3882,44 @@ test "Stts: serialize-parse" {
 
     try std.testing.expectEqual(stts.samples.items.len, stts2.samples.items.len);
     for (stts.samples.items, stts2.samples.items) |s1, s2| try std.testing.expect(std.meta.eql(s1, s2));
+}
+
+test "Stbl: addSample with negative timestamps" {
+    const allocator = std.testing.allocator;
+    var stbl: Stbl = .empty;
+    defer stbl.deinit(allocator);
+
+    try stbl.addSampleEntry(allocator, .{ .video = .{
+        .data_reference_index = 1,
+        .codec = .h264,
+        .width = 16,
+        .height = 16,
+        .codec_config = &.{},
+    } });
+
+    const samples = [_]struct { dts: i64, pts: i64, offset: i32, version: u8 }{
+        .{ .dts = -2, .pts = 0, .offset = 2, .version = 0 },
+        .{ .dts = -1, .pts = -1, .offset = 0, .version = 0 },
+        .{ .dts = 0, .pts = -1, .offset = -1, .version = 1 },
+    };
+
+    for (samples, 1..) |sample, count| {
+        try stbl.addSample(allocator, .{
+            .dts = @bitCast(sample.dts),
+            .pts = @bitCast(sample.pts),
+            .duration = 1,
+            .is_sync = false,
+            .size = 1,
+            .offset = 0,
+        });
+
+        const ctts = &stbl.ctts.?;
+        try std.testing.expectEqual(sample.version, ctts.version);
+        try std.testing.expectEqual(count, ctts.samples.items.len);
+
+        const offset: i32 = @bitCast(ctts.samples.getLast().delta);
+        try std.testing.expectEqual(sample.offset, offset);
+    }
 }
 
 test "Ctts: serialize-parse" {
