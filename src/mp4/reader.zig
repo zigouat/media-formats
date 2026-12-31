@@ -304,7 +304,7 @@ const FileReader = struct {
         var file = try Io.Dir.cwd().openFile(io, path, .{ .mode = .read_only });
         errdefer file.close(io);
         file_reader.reader = file.reader(io, buffer);
-        file_reader.seek_reader = media.io.SeekableReader.fromFile(&file_reader.reader);
+        file_reader.seek_reader = media.io.SeekableReader.fromFileReader(&file_reader.reader);
         file_reader.mp4_reader = try .init(allocator, &file_reader.seek_reader);
     }
 
@@ -351,7 +351,7 @@ test "Mp4Reader: init skips a box with a 64-bit size before moov" {
 
     var buffer: [1024]u8 = undefined;
     var file_reader = file.reader(io, &buffer);
-    var seek_reader = SeekableReader.fromFile(&file_reader);
+    var seek_reader = SeekableReader.fromFileReader(&file_reader);
 
     var mp4_reader = try Mp4Reader.init(allocator, &seek_reader);
     defer mp4_reader.deinit(allocator);
