@@ -19,8 +19,14 @@ var ftyp: box.Ftyp = .{
 
 pub const Error = error{
     UnsupportedMediaType,
+    /// The stream with the given id was not found
     StreamNotFound,
-    InvalidPacketDts,
+    /// The packet timestamp is invalid (e.g. DTS < previous DTS)
+    InvalidPacketTimestamp,
+    /// The stream time base is invalid.
+    ///
+    // / Either the numerator or denominator is zero, or the numerator/denominator is too large to fit in a u32.
+    InvalidTimeBase,
 } || Allocator.Error || Io.Writer.Error;
 
 allocator: Allocator,
@@ -33,23 +39,29 @@ pub const InitConfig = struct {};
 const Stream = struct {
     prev_dts: i64,
     prev_duration: u32,
+    /// MP4 files only support timebases with a numerator of 1, so we store the numerator here to
+    /// convert timestamps to the MP4 timescale.
+    timebase_num: u32,
 
     fn addSampleToTrak(stream: *Stream, allocator: Allocator, trak: *box.Trak, packet: *const media.Packet, pos: u64) !void {
+        const dts = std.math.mul(i64, packet.dts, stream.timebase_num) catch return error.InvalidPacketTimestamp;
+        const pts = std.math.mul(i64, packet.pts, stream.timebase_num) catch return error.InvalidPacketTimestamp;
+        var duration = std.math.cast(u32, packet.duration *| stream.timebase_num) orelse 0;
+
         var stbl = &trak.mdia.minf.stbl;
-        var duration = std.math.cast(u32, packet.duration) orelse 0;
         try stbl.ensureUnusedCapacity(allocator, 1);
 
         if (stbl.stsz.sample_count != 0) {
-            if (packet.dts < stream.prev_dts) return error.InvalidPacketDts;
-            const delta = std.math.cast(u32, packet.dts - stream.prev_dts) orelse return error.InvalidPacketDts;
+            if (dts < stream.prev_dts) return error.InvalidPacketTimestamp;
+            const delta = std.math.cast(u32, dts -| stream.prev_dts) orelse return error.InvalidPacketTimestamp;
             try stbl.stts.addDelta(allocator, delta);
             trak.mdia.mdhd.duration += delta;
             if (duration == 0) duration = delta;
         }
 
         stbl.addSampleAssumeCapacity(.{
-            .dts = @bitCast(packet.dts),
-            .pts = @bitCast(packet.pts),
+            .dts = @bitCast(dts),
+            .pts = @bitCast(pts),
             .size = @intCast(packet.data.len),
             .is_sync = packet.flags.keyframe,
             .duration = 0,
@@ -57,7 +69,7 @@ const Stream = struct {
         });
         try stbl.addChunk(allocator, 1, pos);
 
-        stream.prev_dts = packet.dts;
+        stream.prev_dts = dts;
         stream.prev_duration = duration;
     }
 
@@ -93,12 +105,20 @@ pub fn writeHeader(self: *Mp4Writer) Io.Writer.Error!void {
 
 /// Adds a new stream to the file.
 pub fn addStream(self: *Mp4Writer, stream: *const media.Stream) Error!void {
+    if (stream.time_base.num == 0 or stream.time_base.den == 0) return error.InvalidTimeBase;
+    const timebase_num = std.math.cast(u32, stream.time_base.num) orelse return error.InvalidTimeBase;
+    _ = std.math.cast(u32, stream.time_base.den) orelse return error.InvalidTimeBase;
+
     try self.moov.traks.ensureUnusedCapacity(self.allocator, 1);
     try self.streams.ensureUnusedCapacity(self.allocator, 1);
     var trak = try self.streamToTrak(stream);
     trak.tkhd.track_id = stream.id;
     self.moov.traks.appendAssumeCapacity(trak);
-    self.streams.appendAssumeCapacity(.{ .prev_dts = 0, .prev_duration = 0 });
+    self.streams.appendAssumeCapacity(.{
+        .prev_dts = 0,
+        .prev_duration = 0,
+        .timebase_num = timebase_num,
+    });
     self.moov.mvhd.next_track_id += 1;
 }
 
@@ -111,6 +131,8 @@ pub fn addStream(self: *Mp4Writer, stream: *const media.Stream) Error!void {
 ///
 /// The `duration` of packets are calculated from `dts`, so it is not necessary to set it.
 /// The packet duration is only used for the last packet of a stream if available.
+///
+/// `dts` must be monotonic for each stream.
 pub fn writeFrame(self: *Mp4Writer, packet: media.Packet) Error!void {
     for (self.moov.traks.items, 0..) |*trak, idx| if (trak.tkhd.track_id == packet.stream_id) {
         const pos = self.writer.getPos();
@@ -165,6 +187,11 @@ pub fn writeTrailer(self: *Mp4Writer) !void {
 
 fn streamToTrak(self: *Mp4Writer, stream: *const media.Stream) Error!box.Trak {
     const media_type = stream.mediaType();
+    switch (stream.codec) {
+        .aac, .h264, .h265 => {},
+        else => return error.UnsupportedMediaType,
+    }
+
     const sample_entry: box.SampleEntry = switch (media_type) {
         .video => .{
             .video = .{
@@ -210,6 +237,7 @@ fn streamToTrak(self: *Mp4Writer, stream: *const media.Stream) Error!box.Trak {
     return .{
         .tkhd = .{
             .track_id = self.moov.mvhd.next_track_id,
+            .volume = if (media_type == .audio) 0x0100 else 0,
             .width = if (media_type == .video) sample_entry.video.width else 0,
             .height = if (media_type == .video) sample_entry.video.height else 0,
         },
@@ -284,7 +312,7 @@ fn addStreams(allocator: Allocator) !void {
     }
 }
 
-test "init writer" {
+test "Mp4Writer: init writer" {
     var tmp_dir = std.testing.tmpDir(.{});
     defer tmp_dir.cleanup();
 
@@ -294,7 +322,7 @@ test "init writer" {
     defer file_writer.deinit(testing.io);
 }
 
-test "write valid empty file" {
+test "Mp4Writer: write valid empty file" {
     var tmp_dir = std.testing.tmpDir(.{});
     defer tmp_dir.cleanup();
 
@@ -318,7 +346,7 @@ test "write valid empty file" {
     try testing.expectEqual(null, iterator.next());
 }
 
-test "write valid empty file with streams" {
+test "Mp4Writer: write valid empty file with streams" {
     var tmp_dir = std.testing.tmpDir(.{});
     defer tmp_dir.cleanup();
 
@@ -365,9 +393,12 @@ test "write valid empty file with streams" {
 
     try testing.expectEqual(media.Codec.h264, stream1.codec);
     try testing.expectEqual(media.Codec.aac, stream2.codec);
+
+    try testing.expectEqual(0, reader.moov.traks.items[0].tkhd.volume);
+    try testing.expectEqual(0x0100, reader.moov.traks.items[1].tkhd.volume);
 }
 
-test "write file" {
+test "Mp4Writer: write file" {
     var tmp_dir = std.testing.tmpDir(.{});
     defer tmp_dir.cleanup();
 
@@ -464,11 +495,41 @@ test "write file" {
     try testing.expectEqual(null, try frame_it.nextAlloc(testing.allocator));
 }
 
-test "addStream: a failed allocation leaves no track behind" {
+test "Mp4Writer.addStream: a failed allocation leaves no track behind" {
     try testing.checkAllAllocationFailures(testing.allocator, addStreams, .{});
 }
 
-test "write file with many streams" {
+test "Mp4Writer.addStream: invalid time base" {
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+
+    var buffer: [1024]u8 = undefined;
+    var file_writer: FileWriter = undefined;
+    try file_writer.init(testing.io, testing.allocator, tmp_dir.dir, test_file, &buffer);
+    defer file_writer.deinit(testing.io);
+
+    const mp4_writer = &file_writer.mp4_writer;
+
+    const time_bases = [_]media.Rational{
+        .{ .num = 0, .den = 90000 },
+        .{ .num = 1, .den = 0 },
+        .{ .num = 0, .den = 0 },
+        .{ .num = 1, .den = std.math.maxInt(u32) + 1 },
+    };
+
+    for (time_bases) |time_base| {
+        const stream = media.Stream{
+            .codec = .h264,
+            .id = 3,
+            .time_base = time_base,
+            .config = .{ .video = .{ .width = 1920, .height = 1080 } },
+        };
+
+        try testing.expectEqual(error.InvalidTimeBase, mp4_writer.addStream(&stream));
+    }
+}
+
+test "Mp4Writer: write file with many streams" {
     var tmp_dir = std.testing.tmpDir(.{});
     defer tmp_dir.cleanup();
 
