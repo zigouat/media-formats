@@ -106,6 +106,11 @@ pub fn addStream(self: *Mp4Writer, stream: *const media.Stream) Error!void {
 ///
 /// The frame is written immediately to the file. Interleaving should be
 /// implemented by the user.
+///
+/// The `packet` must have a valid `stream_id` that was previously added with `addStream`.
+///
+/// The `duration` of packets are calculated from `dts`, so it is not necessary to set it.
+/// The packet duration is only used for the last packet of a stream if available.
 pub fn writeFrame(self: *Mp4Writer, packet: media.Packet) Error!void {
     for (self.moov.traks.items, 0..) |*trak, idx| if (trak.tkhd.track_id == packet.stream_id) {
         const pos = self.writer.getPos();

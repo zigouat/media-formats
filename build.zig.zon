@@ -5,8 +5,8 @@
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .media = .{
-            .url = "git+https://github.com/zigouat/media.git#e84cdd36da1c49a5eb9e51a80562876dd393f738",
-            .hash = "media-0.3.0-qc-dCHe-BgD_OdPZCroJIA28EJ8iiXaUl9FH-8D-rKdF",
+            .url = "git+https://github.com/zigouat/media.git#018666519046469446488f74f49863163a578585",
+            .hash = "media-0.3.0-qc-dCN-9BgB2v4jkQH1EYnv9QNyyzmYDO0_OZwpJQAr7",
         },
     },
     .paths = .{
