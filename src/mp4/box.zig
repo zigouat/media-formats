@@ -1163,19 +1163,41 @@ pub const Stbl = struct {
         try self.stsd.addEntry(allocator, try entry.clone(allocator));
     }
 
+    /// Reserves space for `additional_count` more samples in each table that is present.
+    ///
+    /// Adding that many samples, each in its own chunk, doesn't allocate after this call.
+    pub fn ensureUnusedCapacity(stbl: *Stbl, allocator: Allocator, additional_count: usize) Allocator.Error!void {
+        try stbl.stts.ensureUnusedCapacity(allocator, additional_count);
+        try stbl.stsz.ensureUnusedCapacity(allocator, additional_count);
+        try stbl.stsc.ensureUnusedCapacity(allocator, additional_count);
+        if (stbl.ctts) |*ctts| try ctts.ensureUnusedCapacity(allocator, additional_count);
+        if (stbl.stss) |*stss| try stss.ensureUnusedCapacity(allocator, additional_count);
+        if (stbl.stco) |*stco| try stco.ensureUnusedCapacity(allocator, additional_count);
+        if (stbl.co64) |*co64| try co64.ensureUnusedCapacity(allocator, additional_count);
+    }
+
     /// Adds a sample to the Sample Table Box.
-    pub fn addSample(self: *Stbl, allocator: Allocator, sample: SampleMetadata) Allocator.Error!void {
-        try self.stts.addDelta(allocator, sample.duration);
-        try self.stsz.addSample(allocator, sample.size);
+    ///
+    /// This adds:
+    /// - The sample size to the Sample Size Box (stsz)
+    /// - The sample offset to the Composition Time-to-Sample Box (ctts), if present
+    /// - The sample index to the Sync Sample Box (stss), if the sample is a video sync sample
+    ///
+    /// `sample.duration` is ignored: it must be added separately to the Time-to-Sample Box (stts),
+    /// since it's only known once the next sample is.
+    ///
+    /// Asserts that the tables have space for one more sample, see `ensureUnusedCapacity`.
+    pub fn addSampleAssumeCapacity(stbl: *Stbl, sample: SampleMetadata) void {
+        stbl.stsz.addSampleAssumeCapacity(sample.size);
 
         const offset: i32 = @intCast(@as(i64, @bitCast(sample.pts -% sample.dts)));
-        if (self.ctts) |*ctts| {
+        if (stbl.ctts) |*ctts| {
             if (offset < 0) ctts.version = 1;
-            try ctts.addDelta(allocator, @bitCast(offset));
+            ctts.addDeltaAssumeCapacity(@bitCast(offset));
         }
 
-        switch (self.stsd.entries.items[0]) {
-            .video => if (sample.is_sync) try self.stss.?.samples.append(allocator, self.stsz.sample_count),
+        switch (stbl.stsd.entries.items[0]) {
+            .video => if (sample.is_sync) stbl.stss.?.samples.appendAssumeCapacity(stbl.stsz.sample_count),
             else => {},
         }
     }
@@ -1557,17 +1579,26 @@ pub const Stts = struct {
         try writer.writeSliceEndian(TimeToSampleEntry, self.samples.items, .big);
     }
 
+    pub fn ensureUnusedCapacity(stts: *Stts, allocator: Allocator, additional_count: usize) Allocator.Error!void {
+        try stts.samples.ensureUnusedCapacity(allocator, additional_count);
+    }
+
     pub fn addDelta(self: *Stts, allocator: Allocator, delta: u32) Allocator.Error!void {
-        if (self.length() > 0) {
+        try self.ensureUnusedCapacity(allocator, 1);
+        self.addDeltaAssumeCapacity(delta);
+    }
+
+    pub fn addDeltaAssumeCapacity(stts: *Stts, delta: u32) void {
+        if (stts.length() > 0) {
             @branchHint(.likely);
-            var item = &self.samples.items[self.length() - 1];
+            var item = &stts.samples.items[stts.length() - 1];
             if (item.delta == delta) {
                 item.count += 1;
                 return;
             }
         }
 
-        try self.samples.append(allocator, .{ .count = 1, .delta = delta });
+        stts.samples.appendAssumeCapacity(.{ .count = 1, .delta = delta });
     }
 
     fn length(self: *const Stts) usize {
@@ -1619,8 +1650,17 @@ pub const Ctts = struct {
         self.samples.deinit(allocator);
     }
 
+    pub fn ensureUnusedCapacity(ctts: *Ctts, allocator: Allocator, additional_count: usize) Allocator.Error!void {
+        try ctts.samples.ensureUnusedCapacity(allocator, additional_count);
+    }
+
     pub fn addDelta(self: *Ctts, allocator: Allocator, offset: u32) !void {
-        var items = self.samples.items;
+        try self.ensureUnusedCapacity(allocator, 1);
+        self.addDeltaAssumeCapacity(offset);
+    }
+
+    pub fn addDeltaAssumeCapacity(ctts: *Ctts, offset: u32) void {
+        var items = ctts.samples.items;
         if (items.len > 0) {
             @branchHint(.likely);
             var item = &items[items.len - 1];
@@ -1630,7 +1670,7 @@ pub const Ctts = struct {
             }
         }
 
-        try self.samples.append(allocator, .{ .count = 1, .delta = offset });
+        ctts.samples.appendAssumeCapacity(.{ .count = 1, .delta = offset });
     }
 
     pub fn isEmpty(self: *const Ctts) bool {
@@ -1675,6 +1715,10 @@ pub const Stss = struct {
         try writer.writeInt(u32, 0, .big); // version + flags
         try writer.writeInt(u32, @intCast(self.samples.items.len), .big);
         try writer.writeSliceEndian(u32, self.samples.items, .big);
+    }
+
+    pub fn ensureUnusedCapacity(stss: *Stss, allocator: Allocator, additional_count: usize) Allocator.Error!void {
+        try stss.samples.ensureUnusedCapacity(allocator, additional_count);
     }
 
     pub fn deinit(self: *Stss, allocator: Allocator) void {
@@ -1738,9 +1782,18 @@ pub const Stsz = struct {
         }
     }
 
+    pub fn ensureUnusedCapacity(stsz: *Stsz, allocator: Allocator, additional_count: usize) Allocator.Error!void {
+        try stsz.samples.ensureUnusedCapacity(allocator, additional_count);
+    }
+
     pub fn addSample(self: *Stsz, allocator: Allocator, sample_size: u32) Allocator.Error!void {
-        self.sample_count += 1;
-        try self.samples.append(allocator, sample_size);
+        try self.ensureUnusedCapacity(allocator, 1);
+        self.addSampleAssumeCapacity(sample_size);
+    }
+
+    pub fn addSampleAssumeCapacity(stsz: *Stsz, sample_size: u32) void {
+        stsz.samples.appendAssumeCapacity(sample_size);
+        stsz.sample_count += 1;
     }
 
     fn getAt(self: *const Stsz, index: usize) u32 {
@@ -1790,6 +1843,10 @@ pub const Stsc = struct {
         try writer.writeInt(u32, 0, .big); // version + flags
         try writer.writeInt(u32, @intCast(self.entries.items.len), .big);
         try writer.writeSliceEndian(SampleToChunkEntry, self.entries.items, .big);
+    }
+
+    pub fn ensureUnusedCapacity(stsc: *Stsc, allocator: Allocator, additional_count: usize) Allocator.Error!void {
+        try stsc.entries.ensureUnusedCapacity(allocator, additional_count);
     }
 
     /// Adds a new entry.
@@ -1842,6 +1899,10 @@ pub const Stco = struct {
         try writer.writeSliceEndian(u32, self.entries.items, .big);
     }
 
+    pub fn ensureUnusedCapacity(stco: *Stco, allocator: Allocator, additional_count: usize) Allocator.Error!void {
+        try stco.entries.ensureUnusedCapacity(allocator, additional_count);
+    }
+
     pub fn deinit(self: *Stco, allocator: Allocator) void {
         self.entries.deinit(allocator);
     }
@@ -1881,6 +1942,10 @@ pub const Co64 = struct {
         try writer.writeInt(u32, 0, .big); // version + flags
         try writer.writeInt(u32, @intCast(self.entries.items.len), .big);
         try writer.writeSliceEndian(u64, self.entries.items, .big);
+    }
+
+    pub fn ensureUnusedCapacity(co64: *Co64, allocator: Allocator, additional_count: usize) Allocator.Error!void {
+        try co64.entries.ensureUnusedCapacity(allocator, additional_count);
     }
 
     pub fn deinit(self: *Co64, allocator: Allocator) void {
@@ -3884,7 +3949,49 @@ test "Stts: serialize-parse" {
     for (stts.samples.items, stts2.samples.items) |s1, s2| try std.testing.expect(std.meta.eql(s1, s2));
 }
 
-test "Stbl: addSample with negative timestamps" {
+test "Stbl: adding samples doesn't allocate after ensureUnusedCapacity" {
+    const allocator = std.testing.allocator;
+    var stbl: Stbl = .empty;
+    defer stbl.deinit(allocator);
+    stbl.co64 = .{ .entries = .empty };
+
+    try stbl.addSampleEntry(allocator, .{ .video = .{
+        .data_reference_index = 1,
+        .codec = .h264,
+        .width = 16,
+        .height = 16,
+        .codec_config = &.{},
+    } });
+
+    const count = 100;
+    try stbl.ensureUnusedCapacity(allocator, count);
+    try std.testing.expect(stbl.co64.?.entries.capacity >= count);
+
+    // Every value changes, so that each sample needs a new entry in all the tables.
+    const failing_allocator = std.testing.failing_allocator;
+    for (0..count) |idx| {
+        const value: u32 = @intCast(idx);
+        stbl.stts.addDeltaAssumeCapacity(value);
+        stbl.addSampleAssumeCapacity(.{
+            .dts = 0,
+            .pts = value,
+            .duration = 0,
+            .is_sync = true,
+            .size = value,
+            .offset = 0,
+        });
+        try stbl.addChunk(failing_allocator, value, value);
+    }
+
+    try std.testing.expectEqual(count, stbl.stts.samples.items.len);
+    try std.testing.expectEqual(count, stbl.ctts.?.samples.items.len);
+    try std.testing.expectEqual(count, stbl.stss.?.samples.items.len);
+    try std.testing.expectEqual(count, stbl.stsz.samples.items.len);
+    try std.testing.expectEqual(count, stbl.stsc.entries.items.len);
+    try std.testing.expectEqual(count, stbl.stco.?.entries.items.len);
+}
+
+test "Stbl: addSampleAssumeCapacity with negative timestamps" {
     const allocator = std.testing.allocator;
     var stbl: Stbl = .empty;
     defer stbl.deinit(allocator);
@@ -3904,10 +4011,11 @@ test "Stbl: addSample with negative timestamps" {
     };
 
     for (samples, 1..) |sample, count| {
-        try stbl.addSample(allocator, .{
+        try stbl.ensureUnusedCapacity(allocator, 1);
+        stbl.addSampleAssumeCapacity(.{
             .dts = @bitCast(sample.dts),
             .pts = @bitCast(sample.pts),
-            .duration = 1,
+            .duration = 0,
             .is_sync = false,
             .size = 1,
             .offset = 0,

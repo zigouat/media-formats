@@ -17,13 +17,58 @@ var ftyp: box.Ftyp = .{
     .compatible_brands = .fromOwnedSlice(&compatible_brands),
 };
 
-pub const Error = error{ UnsupportedMediaType, StreamNotFound } || Allocator.Error || Io.Writer.Error;
+pub const Error = error{
+    UnsupportedMediaType,
+    StreamNotFound,
+    InvalidPacketDts,
+} || Allocator.Error || Io.Writer.Error;
 
 allocator: Allocator,
 writer: *SeekableWriter,
 moov: box.Moov,
+streams: std.ArrayList(Stream),
 
 pub const InitConfig = struct {};
+
+const Stream = struct {
+    prev_dts: i64,
+    prev_duration: u32,
+
+    fn addSampleToTrak(stream: *Stream, allocator: Allocator, trak: *box.Trak, packet: *const media.Packet, pos: u64) !void {
+        var stbl = &trak.mdia.minf.stbl;
+        var duration = std.math.cast(u32, packet.duration) orelse 0;
+        try stbl.ensureUnusedCapacity(allocator, 1);
+
+        if (stbl.stsz.sample_count != 0) {
+            if (packet.dts < stream.prev_dts) return error.InvalidPacketDts;
+            const delta = std.math.cast(u32, packet.dts - stream.prev_dts) orelse return error.InvalidPacketDts;
+            try stbl.stts.addDelta(allocator, delta);
+            trak.mdia.mdhd.duration += delta;
+            if (duration == 0) duration = delta;
+        }
+
+        stbl.addSampleAssumeCapacity(.{
+            .dts = @bitCast(packet.dts),
+            .pts = @bitCast(packet.pts),
+            .size = @intCast(packet.data.len),
+            .is_sync = packet.flags.keyframe,
+            .duration = 0,
+            .offset = 0,
+        });
+        try stbl.addChunk(allocator, 1, pos);
+
+        stream.prev_dts = packet.dts;
+        stream.prev_duration = duration;
+    }
+
+    fn flushSampleDuration(stream: *Stream, allocator: Allocator, trak: *box.Trak) Allocator.Error!void {
+        var stbl = &trak.mdia.minf.stbl;
+        if (stbl.stsz.sample_count != 0) {
+            try stbl.stts.addDelta(allocator, stream.prev_duration);
+            trak.mdia.mdhd.duration += stream.prev_duration;
+        }
+    }
+};
 
 /// Initializes an mp4 writer that writes to seekable `writer`.
 pub fn init(allocator: Allocator, writer: *SeekableWriter, _: InitConfig) Mp4Writer {
@@ -31,11 +76,13 @@ pub fn init(allocator: Allocator, writer: *SeekableWriter, _: InitConfig) Mp4Wri
         .allocator = allocator,
         .writer = writer,
         .moov = .{ .mvhd = .{ .timescale = default_timescale }, .traks = .empty },
+        .streams = .empty,
     };
 }
 
 pub fn deinit(self: *Mp4Writer) void {
     self.moov.deinit(self.allocator);
+    self.streams.deinit(self.allocator);
 }
 
 /// Writes the header (ftyp box + empty mdat)
@@ -47,9 +94,11 @@ pub fn writeHeader(self: *Mp4Writer) Io.Writer.Error!void {
 /// Adds a new stream to the file.
 pub fn addStream(self: *Mp4Writer, stream: *const media.Stream) Error!void {
     try self.moov.traks.ensureUnusedCapacity(self.allocator, 1);
+    try self.streams.ensureUnusedCapacity(self.allocator, 1);
     var trak = try self.streamToTrak(stream);
     trak.tkhd.track_id = stream.id;
     self.moov.traks.appendAssumeCapacity(trak);
+    self.streams.appendAssumeCapacity(.{ .prev_dts = 0, .prev_duration = 0 });
     self.moov.mvhd.next_track_id += 1;
 }
 
@@ -57,11 +106,16 @@ pub fn addStream(self: *Mp4Writer, stream: *const media.Stream) Error!void {
 ///
 /// The frame is written immediately to the file. Interleaving should be
 /// implemented by the user.
+///
+/// The `packet` must have a valid `stream_id` that was previously added with `addStream`.
+///
+/// The `duration` of packets are calculated from `dts`, so it is not necessary to set it.
+/// The packet duration is only used for the last packet of a stream if available.
 pub fn writeFrame(self: *Mp4Writer, packet: media.Packet) Error!void {
-    for (self.moov.traks.items) |*trak| if (trak.tkhd.track_id == packet.stream_id) {
+    for (self.moov.traks.items, 0..) |*trak, idx| if (trak.tkhd.track_id == packet.stream_id) {
         const pos = self.writer.getPos();
+        try self.streams.items[idx].addSampleToTrak(self.allocator, trak, &packet, pos);
         try self.writer.writer.writeAll(packet.data);
-        try addSampleToTrak(self.allocator, trak, &packet, pos);
         return;
     };
 
@@ -74,6 +128,10 @@ pub fn writeFrame(self: *Mp4Writer, packet: media.Packet) Error!void {
 /// module except for `deinit`.
 pub fn writeTrailer(self: *Mp4Writer) !void {
     const mdat_size: u32 = @intCast(self.writer.getPos() -| ftyp.size());
+
+    for (self.moov.traks.items, 0..) |*trak, idx| {
+        try self.streams.items[idx].flushSampleDuration(self.allocator, trak);
+    }
 
     // Write moov
     var moov = &self.moov;
@@ -88,6 +146,7 @@ pub fn writeTrailer(self: *Mp4Writer) !void {
         if (trak.mediaType() == .video) {
             var stbl = &trak.mdia.minf.stbl;
             if (stbl.stss.?.samples.items.len == 0) {
+                stbl.stss.?.deinit(self.allocator);
                 stbl.stss = null;
             }
 
@@ -173,23 +232,6 @@ fn streamToTrak(self: *Mp4Writer, stream: *const media.Stream) Error!box.Trak {
     };
 }
 
-fn addSampleToTrak(allocator: Allocator, trak: *box.Trak, packet: *const media.Packet, pos: u64) Allocator.Error!void {
-    var stbl = &trak.mdia.minf.stbl;
-    const duration: u32 = @intCast(packet.duration.?);
-
-    try stbl.addSample(allocator, box.SampleMetadata{
-        .dts = @bitCast(packet.dts),
-        .pts = @bitCast(packet.pts),
-        .duration = duration,
-        .size = @intCast(packet.data.len),
-        .is_sync = packet.flags.keyframe,
-        .offset = 0,
-    });
-
-    try stbl.addChunk(allocator, 1, pos);
-    trak.mdia.mdhd.duration += duration;
-}
-
 const testing = std.testing;
 const test_file = "test.mp4";
 const Mp4Reader = @import("reader.zig");
@@ -211,6 +253,36 @@ const FileWriter = struct {
         file_writer.writer.file.close(io);
     }
 };
+
+fn addStreams(allocator: Allocator) !void {
+    // Adding streams doesn't write anything.
+    var seek_writer: SeekableWriter = undefined;
+    var mp4_writer = Mp4Writer.init(allocator, &seek_writer, .{});
+    defer mp4_writer.deinit();
+
+    const streams = [_]media.Stream{
+        .{
+            .codec = .h264,
+            .id = 3,
+            .time_base = .ofDen(90000),
+            .config = .{ .video = .{ .width = 16, .height = 16 } },
+        },
+        .{
+            .codec = .aac,
+            .id = 4,
+            .time_base = .ofDen(44100),
+            .config = .{ .audio = .{ .channels = 2, .sample_rate = 44100 } },
+        },
+    };
+
+    for (&streams, 0..) |*stream, idx| {
+        mp4_writer.addStream(stream) catch |err| {
+            try testing.expectEqual(idx, mp4_writer.moov.traks.items.len);
+            try testing.expectEqual(idx + 1, mp4_writer.moov.mvhd.next_track_id);
+            return err;
+        };
+    }
+}
 
 test "init writer" {
     var tmp_dir = std.testing.tmpDir(.{});
@@ -386,40 +458,10 @@ test "write file" {
                 audio_idx += 1;
             },
         }
-        try testing.expectEqual(1, packet.?.duration.?);
+        try testing.expectEqual(1, packet.?.duration);
     }
 
     try testing.expectEqual(null, try frame_it.nextAlloc(testing.allocator));
-}
-
-fn addStreams(allocator: Allocator) !void {
-    // Adding streams doesn't write anything.
-    var seek_writer: SeekableWriter = undefined;
-    var mp4_writer = Mp4Writer.init(allocator, &seek_writer, .{});
-    defer mp4_writer.deinit();
-
-    const streams = [_]media.Stream{
-        .{
-            .codec = .h264,
-            .id = 3,
-            .time_base = .ofDen(90000),
-            .config = .{ .video = .{ .width = 16, .height = 16 } },
-        },
-        .{
-            .codec = .aac,
-            .id = 4,
-            .time_base = .ofDen(44100),
-            .config = .{ .audio = .{ .channels = 2, .sample_rate = 44100 } },
-        },
-    };
-
-    for (&streams, 0..) |*stream, idx| {
-        mp4_writer.addStream(stream) catch |err| {
-            try testing.expectEqual(idx, mp4_writer.moov.traks.items.len);
-            try testing.expectEqual(idx + 1, mp4_writer.moov.mvhd.next_track_id);
-            return err;
-        };
-    }
 }
 
 test "addStream: a failed allocation leaves no track behind" {

@@ -405,7 +405,7 @@ test "Mp4Reader: readFrame returns first video keyframe" {
     try testing.expectEqual(4454, packet.data.len);
     try testing.expectEqual(0, packet.dts);
     try testing.expectEqual(0, packet.pts);
-    try testing.expectEqual(1024, packet.duration.?);
+    try testing.expectEqual(1024, packet.duration);
     try testing.expect(packet.flags.keyframe);
     try testing.expect(packet.ownsData());
 }
