@@ -233,25 +233,32 @@ pub const Moov = struct {
 
     pub fn parse(allocator: Allocator, header: Header, reader: *std.Io.Reader) ReadError!Moov {
         var offset: u64 = 0;
-        var mvhd: ?Mvhd = null;
-        var traks: std.ArrayList(Trak) = .empty;
-        errdefer {
-            for (traks.items) |*trak| trak.deinit(allocator);
-            traks.deinit(allocator);
-        }
+        var mvhd_present: bool = false;
+        var moov: Moov = .empty;
+        errdefer moov.deinit(allocator);
 
         while (offset < header.payloadSize()) {
             const inner_header = try Header.parse(reader);
             offset += inner_header.size;
             switch (inner_header.type) {
-                .mvhd => mvhd = try Mvhd.parse(inner_header, reader),
-                .trak => try traks.append(allocator, try Trak.parse(allocator, inner_header, reader)),
+                .mvhd => {
+                    moov.mvhd = try Mvhd.parse(inner_header, reader);
+                    mvhd_present = true;
+                },
+                .trak => {
+                    try moov.traks.ensureUnusedCapacity(allocator, 1);
+                    moov.traks.appendAssumeCapacity(try Trak.parse(allocator, inner_header, reader));
+                },
+                .mvex => {
+                    if (moov.mvex != null) return error.InvalidMoovBox;
+                    moov.mvex = try Mvex.parse(allocator, reader, inner_header);
+                },
                 else => try reader.discardAll64(inner_header.payloadSize()),
             }
         }
 
-        if (mvhd == null) return error.InvalidMoovBox;
-        return .{ .mvhd = mvhd.?, .traks = traks };
+        if (!mvhd_present) return error.InvalidMoovBox;
+        return moov;
     }
 
     pub fn write(self: *const Moov, writer: *std.Io.Writer) SampleEntryWriteError!void {
@@ -259,11 +266,13 @@ pub const Moov = struct {
         try header.write(writer);
         try self.mvhd.write(writer);
         for (self.traks.items) |*trak| try trak.write(writer);
+        if (self.mvex) |*box| try box.write(writer);
     }
 
     pub fn deinit(self: *Moov, allocator: Allocator) void {
         for (self.traks.items) |*trak| trak.deinit(allocator);
         self.traks.deinit(allocator);
+        if (self.mvex) |*box| box.deinit(allocator);
     }
 };
 
@@ -289,8 +298,7 @@ pub const Mvhd = struct {
         var mvhd = Mvhd{ .version = version, .timescale = 0 };
 
         if (mvhd.size() != header.size) return error.InvalidMvhdBox;
-
-        reader.toss(3); // flags
+        try reader.discardAll(3); // flags
 
         if (version == 1) {
             mvhd.creation_time = try reader.takeInt(u64, .big);
@@ -305,7 +313,7 @@ pub const Mvhd = struct {
         }
 
         // rate + volume + reserved + matrix + pre_defined
-        _ = try reader.discard(.limited(4 + 2 + 10 + @sizeOf(@TypeOf(unity_matrix)) + 24));
+        try reader.discardAll(4 + 2 + 10 + @sizeOf(@TypeOf(unity_matrix)) + 24);
         mvhd.next_track_id = try reader.takeInt(u32, .big);
         return mvhd;
     }
@@ -477,7 +485,7 @@ pub const Mehd = struct {
     fragment_duration: u64,
 
     pub fn size(self: *const Mehd) usize {
-        return Header.full_box_header_size + (self.version + 1) * 4;
+        return Header.full_box_header_size + (@as(usize, self.version) + 1) * 4;
     }
 
     pub fn parse(reader: *Reader, header: Header) ReadError!Mehd {
@@ -598,19 +606,19 @@ pub const Tkhd = struct {
 
         if (tkhd.size() != header.size) return error.InvalidTkhdBox;
 
-        reader.toss(3); // flags
+        try reader.discardAll(3); // flags
 
         if (version == 1) {
             tkhd.creation_time = try reader.takeInt(u64, .big);
             tkhd.modification_time = try reader.takeInt(u64, .big);
             tkhd.track_id = try reader.takeInt(u32, .big);
-            reader.toss(4); // reserved
+            try reader.discardAll(4); // reserved
             tkhd.duration = try reader.takeInt(u64, .big);
         } else {
             tkhd.creation_time = try reader.takeInt(u32, .big);
             tkhd.modification_time = try reader.takeInt(u32, .big);
             tkhd.track_id = try reader.takeInt(u32, .big);
-            reader.toss(4); // reserved
+            try reader.discardAll(4); // reserved
             tkhd.duration = try reader.takeInt(u32, .big);
         }
 
@@ -737,13 +745,13 @@ pub const Mdhd = struct {
 
         if (mdhd.size() != header.size) return error.InvalidMdhdBox;
 
-        reader.toss(3); // flags
+        try reader.discardAll(3); // flags
         if (version == 1) {
-            reader.toss(8 + 8); // creation_time + modification_time
+            try reader.discardAll(8 + 8); // creation_time + modification_time
             mdhd.timescale = try reader.takeInt(u32, .big);
             mdhd.duration = try reader.takeInt(u64, .big);
         } else {
-            reader.toss(4 + 4); // creation_time + modification_time
+            try reader.discardAll(4 + 4); // creation_time + modification_time
             mdhd.timescale = try reader.takeInt(u32, .big);
             mdhd.duration = try reader.takeInt(u32, .big);
         }
@@ -753,7 +761,7 @@ pub const Mdhd = struct {
         mdhd.language[1] = @intCast(((language_bits >> 5) & 0x1F) + 0x60);
         mdhd.language[2] = @intCast(((language_bits >> 0) & 0x1F) + 0x60);
 
-        reader.toss(2); // pre_defined
+        try reader.discardAll(2); // pre_defined
 
         return mdhd;
     }
@@ -805,9 +813,9 @@ pub const Hdlr = struct {
 
         if (header.payloadSize() < fixed_size) return error.InvalidHdlrBox;
 
-        _ = try reader.discard(.limited(8)); // version + flags + pre_defined
+        try reader.discardAll(8); // version + flags + pre_defined
         hdlr.handler_type = try reader.takeInt(u32, .big);
-        _ = try reader.discard(.limited(12)); // reserved
+        try reader.discardAll(12); // reserved
 
         const name_size = try header.payloadLen() - fixed_size;
         hdlr.name = try allocator.alloc(u8, name_size);
@@ -932,7 +940,7 @@ pub const Dref = struct {
     pub fn parse(allocator: Allocator, header: Header, reader: *Reader) ReadError!Dref {
         if (header.payloadSize() < table_header_size) return error.InvalidDrefBox;
 
-        _ = try reader.discard(.limited(version_flags_size));
+        try reader.discardAll(version_flags_size);
         const entry_count = try reader.takeInt(u32, .big);
         if (entry_count == 0) return error.InvalidDrefBox;
 
@@ -980,7 +988,7 @@ pub const DataEntryUrl = struct {
     pub fn parse(allocator: Allocator, header: Header, reader: *Reader) ReadError!DataEntryUrl {
         if (header.payloadSize() < version_flags_size) return error.InvalidDataEntryUrlBox;
 
-        _ = try reader.discard(.limited(version_flags_size));
+        try reader.discardAll(version_flags_size);
 
         var box = DataEntryUrl{ .url = &.{} };
         const url_size = try header.payloadLen() - version_flags_size;
@@ -1241,7 +1249,7 @@ pub const Stsd = struct {
     pub fn parse(allocator: Allocator, header: Header, reader: *Reader) ReadError!Stsd {
         if (header.payloadSize() < table_header_size) return error.InvalidStsdBox;
 
-        _ = try reader.discard(.limited(version_flags_size));
+        try reader.discardAll(version_flags_size);
         const entry_count = try reader.takeInt(u32, .big);
         if (entry_count == 0) return error.InvalidStsdBox;
 
@@ -1338,7 +1346,7 @@ pub const VideoSampleEntry = struct {
     pub fn parse(allocator: Allocator, header: Header, reader: *Reader) ReadError!VideoSampleEntry {
         if (header.payloadSize() < fixed_size) return error.InvalidVideoSampleEntry;
 
-        _ = try reader.discard(.limited(6)); // reserved
+        try reader.discardAll(6); // reserved
 
         var sample_entry = VideoSampleEntry{
             .codec = switch (header.type) {
@@ -1458,7 +1466,7 @@ pub const AudioSampleEntry = struct {
     pub fn parse(allocator: Allocator, header: Header, reader: *Reader) ReadError!AudioSampleEntry {
         if (header.payloadSize() < fixed_size) return error.InvalidAudioSampleEntry;
 
-        _ = try reader.discard(.limited(6)); // reserved
+        try reader.discardAll(6); // reserved
 
         var sample_entry = AudioSampleEntry{
             .codec = .unknown,
@@ -1471,11 +1479,11 @@ pub const AudioSampleEntry = struct {
 
         sample_entry.data_reference_index = try reader.takeInt(u16, .big);
 
-        _ = try reader.discard(.limited(8)); // reserved
+        try reader.discardAll(8); // reserved
 
         sample_entry.channelcount = try reader.takeInt(u16, .big);
         sample_entry.samplesize = try reader.takeInt(u16, .big);
-        _ = try reader.discard(.limited(4)); // pre_defined + reserved
+        try reader.discardAll(4); // pre_defined + reserved
         sample_entry.samplerate = try reader.takeInt(u32, .big) >> 16;
 
         var offset: u64 = fixed_size;
@@ -1564,7 +1572,7 @@ pub const Stts = struct {
     pub fn parse(allocator: Allocator, header: Header, reader: *Reader) ReadError!Stts {
         if (header.payloadSize() < table_header_size) return error.InvalidSttsBox;
 
-        _ = try reader.discard(.limited(version_flags_size));
+        try reader.discardAll(version_flags_size);
         const entry_count = try reader.takeInt(u32, .big);
         if (header.payloadSize() != table_header_size + entry_count * @sizeOf(TimeToSampleEntry)) return error.InvalidSttsBox;
 
@@ -1632,7 +1640,7 @@ pub const Ctts = struct {
         if (header.payloadSize() < table_header_size) return error.InvalidCttsBox;
 
         const version = try reader.takeByte();
-        _ = try reader.discard(.limited(3)); // version + flags
+        try reader.discardAll(3); // version + flags
         const entry_count = try reader.takeInt(u32, .big);
         if (header.payloadSize() != table_header_size + entry_count * @sizeOf(CompositionTimeToSampleEntry)) return error.InvalidCttsBox;
 
@@ -1700,7 +1708,7 @@ pub const Stss = struct {
     pub fn parse(allocator: Allocator, header: Header, reader: *Reader) ReadError!Stss {
         if (header.payloadSize() < table_header_size) return error.InvalidStssBox;
 
-        reader.toss(version_flags_size);
+        try reader.discardAll(version_flags_size);
         const entry_count = try reader.takeInt(u32, .big);
         var stss = Stss{
             .samples = try .initCapacity(allocator, entry_count),
@@ -1757,7 +1765,7 @@ pub const Stsz = struct {
     pub fn parse(allocator: Allocator, header: Header, reader: *Reader) ReadError!Stsz {
         if (header.payloadSize() < fixed_size) return error.InvalidStszBox;
 
-        _ = try reader.discard(.limited(version_flags_size));
+        try reader.discardAll(version_flags_size);
         const sample_size = try reader.takeInt(u32, .big);
         const sample_count = try reader.takeInt(u32, .big);
 
@@ -1833,7 +1841,7 @@ pub const Stsc = struct {
     pub fn parse(allocator: Allocator, header: Header, reader: *Reader) ReadError!Stsc {
         if (header.payloadSize() < table_header_size) return error.InvalidStscBox;
 
-        _ = try reader.discard(.limited(version_flags_size));
+        try reader.discardAll(version_flags_size);
         const entry_count = try reader.takeInt(u32, .big);
         if (header.payloadSize() != table_header_size + entry_count * @sizeOf(SampleToChunkEntry)) return error.InvalidStscBox;
 
@@ -1890,7 +1898,7 @@ pub const Stco = struct {
     pub fn parse(allocator: Allocator, header: Header, reader: *Reader) ReadError!Stco {
         if (header.payloadSize() < table_header_size) return error.InvalidStcoBox;
 
-        reader.toss(version_flags_size);
+        try reader.discardAll(version_flags_size);
         const entry_count = try reader.takeInt(u32, .big);
         if (header.payloadSize() != table_header_size + entry_count * @sizeOf(u32)) return error.InvalidStcoBox;
 
@@ -1931,7 +1939,7 @@ pub const Co64 = struct {
     pub fn parse(allocator: Allocator, header: Header, reader: *Reader) ReadError!Co64 {
         if (header.payloadSize() < table_header_size) return error.InvalidCo64Box;
 
-        reader.toss(version_flags_size);
+        try reader.discardAll(version_flags_size);
         const entry_count = try reader.takeInt(u32, .big);
         var co64 = Co64{
             .entries = try .initCapacity(allocator, entry_count),
@@ -2400,23 +2408,25 @@ test "Moov: parse moov" {
     try std.testing.expectEqual(44_100, audio_trak.timescale());
 }
 
-test "Moov: allocation error" {
-    var failing_allocator = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 2 });
-    const allocator = failing_allocator.allocator();
+test "Moov: check for leaks" {
     const io = std.testing.io;
 
-    var fs = try std.Io.Dir.cwd().openFile(io, "fixtures/moov.bin", .{ .mode = .read_only });
-    defer fs.close(io);
+    const parse_moov = struct {
+        fn parseMoov(allocator: std.mem.Allocator) !void {
+            var fs = try std.Io.Dir.cwd().openFile(io, "fixtures/moov.bin", .{ .mode = .read_only });
+            defer fs.close(io);
 
-    var buffer: [64]u8 = undefined;
-    var fs_reader = fs.reader(io, &buffer);
-    const reader = &fs_reader.interface;
+            var buffer: [128]u8 = @splat(0);
+            var fs_reader = fs.reader(io, &buffer);
+            const reader = &fs_reader.interface;
 
-    const header = try Header.parse(reader);
-    try std.testing.expectEqual(.moov, header.type);
-    try std.testing.expectEqual(812_644, header.size);
+            const header = try Header.parse(reader);
+            var moov = try Moov.parse(allocator, header, reader);
+            moov.deinit(allocator);
+        }
+    }.parseMoov;
 
-    try std.testing.expectError(error.OutOfMemory, Moov.parse(allocator, header, reader));
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, parse_moov, .{});
 }
 
 test "Stsc: parses entries correctly" {
