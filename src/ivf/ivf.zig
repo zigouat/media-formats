@@ -5,6 +5,7 @@ const std = @import("std");
 const media = @import("media");
 
 const Io = std.Io;
+const SeekableWriter = media.io.SeekableWriter;
 
 const header_size = 32;
 const header_signature = "DKIF";
@@ -160,36 +161,29 @@ pub const Reader = struct {
 
 /// A writer for IVF streams.
 pub const Writer = struct {
-    file_writer: Io.File.Writer,
-    nb_frames: u32 = 0,
+    seek_writer: *SeekableWriter,
+    num_frames: u32,
 
-    pub fn init(io: Io, dir: ?Io.Dir, path: []const u8, buffer: []u8) !Writer {
-        const base_dir = dir orelse Io.Dir.cwd();
-        const file = try base_dir.createFile(io, path, .{ .truncate = true });
-        return .{ .file_writer = file.writer(io, buffer) };
+    pub fn init(writer: *SeekableWriter) Writer {
+        return .{ .seek_writer = writer, .num_frames = 0 };
     }
 
-    pub fn deinit(writer: *Writer) void {
-        writer.file_writer.file.close(writer.file_writer.io);
+    pub fn writeHeader(ivf_writer: *Writer, stream: *const media.Stream) !void {
+        try Header.fromStream(stream).write(ivf_writer.seek_writer.writer);
     }
 
-    pub fn writeHeader(writer: *Writer, stream: *const media.Stream) !void {
-        try Header.fromStream(stream).write(&writer.file_writer.interface);
-    }
-
-    pub fn writeFrame(writer: *Writer, packet: *const media.Packet) !void {
-        var out = &writer.file_writer.interface;
-
+    pub fn writeFrame(ivf_writer: *Writer, packet: *const media.Packet) !void {
+        var out = ivf_writer.seek_writer.writer;
         try out.writeInt(u32, @intCast(packet.data.len), .little);
         try out.writeInt(u64, @bitCast(packet.dts), .little);
         try out.writeAll(packet.data);
-
-        writer.nb_frames += 1;
+        ivf_writer.num_frames += 1;
     }
 
-    pub fn flush(writer: *Writer) !void {
-        try writer.file_writer.seekTo(24);
-        try writer.file_writer.interface.writeInt(u32, writer.nb_frames, .little);
+    pub fn flush(ivf_writer: *Writer) !void {
+        try ivf_writer.seek_writer.seekTo(24);
+        try ivf_writer.seek_writer.writer.writeInt(u32, ivf_writer.num_frames, .little);
+        try ivf_writer.seek_writer.flush();
     }
 };
 
@@ -348,34 +342,25 @@ test "Reader: next returns error if buffer is small" {
 }
 
 test "Writer: write and read back" {
-    var fs = try Io.Dir.cwd().openFile(testing.io, "fixtures/ivf/test_vp8_10.ivf", .{ .mode = .read_only });
-    defer fs.close(testing.io);
+    const ivf_content = try Io.Dir.cwd().readFileAlloc(testing.io, "fixtures/ivf/test_vp8_10.ivf", testing.allocator, .unlimited);
+    defer testing.allocator.free(ivf_content);
 
-    var buffer: [1024]u8 = @splat(0);
-    var reader = fs.readerStreaming(testing.io, &buffer);
-    var ivf_reader = try Reader.init(&reader.interface);
+    var reader = Io.Reader.fixed(ivf_content);
+    var ivf_reader = try Reader.init(&reader);
 
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
+    var mem_writer = media.io.SeekableMemoryWriter.init(testing.allocator);
+    var seek_writer = SeekableWriter.fromMemoryWriter(&mem_writer);
+    defer mem_writer.deinit();
 
-    var out_buffer: [1024]u8 = @splat(0);
-    var writer = try Writer.init(testing.io, tmp.dir, "test_output.ivf", &out_buffer);
-    defer writer.deinit();
-
-    try writer.writeHeader(&ivf_reader.stream);
+    var ivf_writer = Writer.init(&seek_writer);
+    try ivf_writer.writeHeader(&ivf_reader.stream);
 
     while (true) {
-        var packet = try ivf_reader.nextAlloc(testing.allocator);
-        if (packet == null) break;
-        defer packet.?.deinit(testing.allocator);
-
-        try writer.writeFrame(&packet.?);
+        var packet = (try ivf_reader.nextAlloc(testing.allocator)) orelse break;
+        defer packet.deinit(testing.allocator);
+        try ivf_writer.writeFrame(&packet);
     }
-    try writer.flush();
+    try ivf_writer.flush();
 
-    const content_in = try Io.Dir.cwd().readFileAlloc(testing.io, "fixtures/ivf/test_vp8_10.ivf", testing.allocator, .unlimited);
-    defer testing.allocator.free(content_in);
-    const content_out = try tmp.dir.readFileAlloc(testing.io, "test_output.ivf", testing.allocator, .unlimited);
-    defer testing.allocator.free(content_out);
-    try testing.expectEqualSlices(u8, content_in, content_out);
+    try testing.expectEqualSlices(u8, ivf_content, mem_writer.written());
 }
