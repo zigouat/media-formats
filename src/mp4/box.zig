@@ -1210,14 +1210,14 @@ pub const Stbl = struct {
         }
     }
 
-    pub fn addChunk(self: *Stbl, allocator: Allocator, samples_per_chunk: u32, chunk_offset: u64) Allocator.Error!void {
-        try self.stco.?.entries.append(allocator, @intCast(chunk_offset));
+    pub fn addChunkAssumeCapacity(self: *Stbl, samples_per_chunk: u32, chunk_offset: u64) void {
+        self.stco.?.entries.appendAssumeCapacity(@intCast(chunk_offset));
         const stsc_entry = SampleToChunkEntry{
             .first_chunk = @intCast(self.stco.?.entries.items.len),
             .samples_per_chunk = samples_per_chunk,
             .sample_description_index = 1, // always use the first sample description for now
         };
-        try self.stsc.addEntry(allocator, stsc_entry);
+        self.stsc.addEntryAssumeCapacity(stsc_entry);
     }
 };
 
@@ -1860,12 +1860,15 @@ pub const Stsc = struct {
     /// Adds a new entry.
     pub fn addEntry(self: *Stsc, allocator: Allocator, new_entry: SampleToChunkEntry) Allocator.Error!void {
         if (self.entries.getLastOrNull()) |entry| if (entry.sample_description_index == new_entry.sample_description_index and
-            entry.samples_per_chunk == new_entry.samples_per_chunk)
-        {
-            return;
-        };
+            entry.samples_per_chunk == new_entry.samples_per_chunk) return;
 
         try self.entries.append(allocator, new_entry);
+    }
+
+    pub fn addEntryAssumeCapacity(self: *Stsc, new_entry: SampleToChunkEntry) void {
+        if (self.entries.getLastOrNull()) |entry| if (entry.sample_description_index == new_entry.sample_description_index and
+            entry.samples_per_chunk == new_entry.samples_per_chunk) return;
+        self.entries.appendAssumeCapacity(new_entry);
     }
 
     pub fn deinit(self: *Stsc, allocator: Allocator) void {
@@ -3988,7 +3991,6 @@ test "Stbl: adding samples doesn't allocate after ensureUnusedCapacity" {
     try std.testing.expect(stbl.co64.?.entries.capacity >= count);
 
     // Every value changes, so that each sample needs a new entry in all the tables.
-    const failing_allocator = std.testing.failing_allocator;
     for (0..count) |idx| {
         const value: u32 = @intCast(idx);
         stbl.stts.addDeltaAssumeCapacity(value);
@@ -4000,7 +4002,7 @@ test "Stbl: adding samples doesn't allocate after ensureUnusedCapacity" {
             .size = value,
             .offset = 0,
         });
-        try stbl.addChunk(failing_allocator, value, value);
+        stbl.addChunkAssumeCapacity(value, value);
     }
 
     try std.testing.expectEqual(count, stbl.stts.samples.items.len);
