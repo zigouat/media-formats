@@ -304,26 +304,7 @@ fn streamToTrak(mp4_writer: *Mp4Writer, stream: *const media.Stream) Error!box.T
 }
 
 const testing = std.testing;
-const test_file = "test.mp4";
 const Mp4Reader = @import("reader.zig");
-
-const FileWriter = struct {
-    writer: Io.File.Writer,
-    seek_writer: SeekableWriter,
-    mp4_writer: Mp4Writer,
-
-    fn init(file_writer: *FileWriter, io: Io, allocator: std.mem.Allocator, dir: Io.Dir, path: []const u8, buffer: []u8) !void {
-        const file = try dir.createFile(io, path, .{});
-        file_writer.writer = file.writer(io, buffer);
-        file_writer.seek_writer = SeekableWriter.fromFileWriter(&file_writer.writer);
-        file_writer.mp4_writer = .init(allocator, &file_writer.seek_writer, .{});
-    }
-
-    fn deinit(file_writer: *FileWriter, io: Io) void {
-        file_writer.mp4_writer.deinit();
-        file_writer.writer.file.close(io);
-    }
-};
 
 fn addStreams(allocator: Allocator) !void {
     // Adding streams doesn't write anything.
@@ -356,49 +337,73 @@ fn addStreams(allocator: Allocator) !void {
 }
 
 test "Mp4Writer: init writer" {
-    var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
+    var mem_writer = media.io.SeekableMemoryWriter.init(testing.allocator);
+    var seek_writer = media.io.SeekableWriter.fromMemoryWriter(&mem_writer);
+    defer mem_writer.deinit();
 
-    var buffer: [1024]u8 = undefined;
-    var file_writer: FileWriter = undefined;
-    try file_writer.init(testing.io, testing.allocator, tmp_dir.dir, test_file, &buffer);
-    defer file_writer.deinit(testing.io);
+    var mp4_writer = Mp4Writer.init(testing.allocator, &seek_writer, .{});
+    defer mp4_writer.deinit();
+}
+
+test "Mp4Writer.addStream: a failed allocation leaves no track behind" {
+    try testing.checkAllAllocationFailures(testing.allocator, addStreams, .{});
+}
+
+test "Mp4Writer.addStream: invalid time base" {
+    var mem_writer = media.io.SeekableMemoryWriter.init(testing.allocator);
+    var seek_writer = media.io.SeekableWriter.fromMemoryWriter(&mem_writer);
+    defer mem_writer.deinit();
+
+    var mp4_writer = Mp4Writer.init(testing.allocator, &seek_writer, .{});
+    defer mp4_writer.deinit();
+
+    const time_bases = [_]media.Rational{
+        .{ .num = 0, .den = 90000 },
+        .{ .num = 1, .den = 0 },
+        .{ .num = 0, .den = 0 },
+        .{ .num = 1, .den = std.math.maxInt(u32) + 1 },
+    };
+
+    for (time_bases) |time_base| {
+        const stream = media.Stream{
+            .codec = .h264,
+            .id = 3,
+            .time_base = time_base,
+            .config = .{ .video = .{ .width = 1920, .height = 1080 } },
+        };
+
+        try testing.expectEqual(error.InvalidTimeBase, mp4_writer.addStream(&stream));
+    }
 }
 
 test "Mp4Writer: write valid empty file" {
-    var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
+    var mem_writer = media.io.SeekableMemoryWriter.init(testing.allocator);
+    var seek_writer = media.io.SeekableWriter.fromMemoryWriter(&mem_writer);
+    defer mem_writer.deinit();
 
-    var buffer: [1024]u8 = undefined;
-    var file_writer: FileWriter = undefined;
-    try file_writer.init(testing.io, testing.allocator, tmp_dir.dir, test_file, &buffer);
-    defer file_writer.deinit(testing.io);
+    var mp4_writer = Mp4Writer.init(testing.allocator, &seek_writer, .{});
+    defer mp4_writer.deinit();
 
-    try testing.expectEqual({}, try file_writer.mp4_writer.writeHeader());
-    try testing.expectEqual({}, try file_writer.mp4_writer.writeTrailer());
+    try testing.expectEqual({}, try mp4_writer.writeHeader());
+    try testing.expectEqual({}, try mp4_writer.writeTrailer());
 
-    const file = try tmp_dir.dir.openFile(testing.io, test_file, .{});
-    defer file.close(testing.io);
-    var file_reader = file.reader(testing.io, &buffer);
-    var seek_reader = media.io.SeekableReader.fromFileReader(&file_reader);
+    var reader = Io.Reader.fixed(mem_writer.written());
+    var seek_reader = media.io.SeekableReader.fromFixedReader(&reader);
 
-    var reader = try Mp4Reader.init(testing.allocator, &seek_reader);
-    defer reader.deinit(testing.allocator);
+    var mp4_reader = try Mp4Reader.init(testing.allocator, &seek_reader);
+    defer mp4_reader.deinit(testing.allocator);
 
-    var iterator = reader.streamIterator();
+    var iterator = mp4_reader.streamIterator();
     try testing.expectEqual(null, iterator.next());
 }
 
 test "Mp4Writer: write valid empty file with streams" {
-    var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
+    var mem_writer = media.io.SeekableMemoryWriter.init(testing.allocator);
+    var seek_writer = media.io.SeekableWriter.fromMemoryWriter(&mem_writer);
+    defer mem_writer.deinit();
 
-    var buffer: [1024]u8 = undefined;
-    var file_writer: FileWriter = undefined;
-    try file_writer.init(testing.io, testing.allocator, tmp_dir.dir, test_file, &buffer);
-    defer file_writer.deinit(testing.io);
-
-    const mp4_writer = &file_writer.mp4_writer;
+    var mp4_writer = Mp4Writer.init(testing.allocator, &seek_writer, .{});
+    defer mp4_writer.deinit();
 
     try testing.expectEqual({}, try mp4_writer.writeHeader());
 
@@ -420,16 +425,13 @@ test "Mp4Writer: write valid empty file with streams" {
     try testing.expectEqual({}, try mp4_writer.addStream(&expected_stream2));
     try testing.expectEqual({}, try mp4_writer.writeTrailer());
 
-    const file = try tmp_dir.dir.openFile(testing.io, test_file, .{});
-    defer file.close(testing.io);
+    var reader = Io.Reader.fixed(mem_writer.written());
+    var seek_reader = media.io.SeekableReader.fromFixedReader(&reader);
 
-    var file_reader = file.reader(testing.io, &buffer);
-    var seek_reader = media.io.SeekableReader.fromFileReader(&file_reader);
+    var mp4_reader = try Mp4Reader.init(testing.allocator, &seek_reader);
+    defer mp4_reader.deinit(testing.allocator);
 
-    var reader = try Mp4Reader.init(testing.allocator, &seek_reader);
-    defer reader.deinit(testing.allocator);
-
-    var iterator = reader.streamIterator();
+    var iterator = mp4_reader.streamIterator();
     const stream1 = iterator.next().?;
     const stream2 = iterator.next().?;
     try testing.expectEqual(null, iterator.next());
@@ -437,20 +439,23 @@ test "Mp4Writer: write valid empty file with streams" {
     try testing.expectEqual(media.Codec.h264, stream1.codec);
     try testing.expectEqual(media.Codec.aac, stream2.codec);
 
-    try testing.expectEqual(0, reader.moov.traks.items[0].tkhd.volume);
-    try testing.expectEqual(0x0100, reader.moov.traks.items[1].tkhd.volume);
+    try testing.expectEqual(0, mp4_reader.moov.traks.items[0].tkhd.volume);
+    try testing.expectEqual(0x0100, mp4_reader.moov.traks.items[1].tkhd.volume);
 }
 
 test "Mp4Writer: write file" {
-    var tmp_dir = std.testing.tmpDir(.{});
+    var tmp_dir = testing.tmpDir(.{});
     defer tmp_dir.cleanup();
 
-    var buffer: [1024]u8 = undefined;
-    var file_writer: FileWriter = undefined;
-    try file_writer.init(testing.io, testing.allocator, tmp_dir.dir, test_file, &buffer);
-    defer file_writer.deinit(testing.io);
+    const file = try tmp_dir.dir.createFile(testing.io, "test.mp4", .{ .read = true });
+    defer file.close(testing.io);
 
-    const mp4_writer = &file_writer.mp4_writer;
+    var write_buffer: [1024]u8 = undefined;
+    var file_writer = file.writer(testing.io, &write_buffer);
+    var seek_writer = media.io.SeekableWriter.fromFileWriter(&file_writer);
+
+    var mp4_writer = Mp4Writer.init(testing.allocator, &seek_writer, .{});
+    defer mp4_writer.deinit();
 
     try mp4_writer.writeHeader();
 
@@ -491,21 +496,19 @@ test "Mp4Writer: write file" {
 
     try mp4_writer.writeTrailer();
 
-    const file = try tmp_dir.dir.openFile(testing.io, test_file, .{});
-    defer file.close(testing.io);
-
-    var file_reader = file.reader(testing.io, &buffer);
+    var read_buffer: [1024]u8 = undefined;
+    var file_reader = file.reader(testing.io, &read_buffer);
     var seek_reader = media.io.SeekableReader.fromFileReader(&file_reader);
 
-    var reader = try Mp4Reader.init(testing.allocator, &seek_reader);
-    defer reader.deinit(testing.allocator);
+    var mp4_reader = try Mp4Reader.init(testing.allocator, &seek_reader);
+    defer mp4_reader.deinit(testing.allocator);
 
-    var iterator = reader.streamIterator();
+    var iterator = mp4_reader.streamIterator();
     try testing.expect(iterator.next() != null);
     try testing.expect(iterator.next() != null);
     try testing.expect(iterator.next() == null);
 
-    var frame_it = try reader.frameIterator(testing.allocator);
+    var frame_it = try mp4_reader.frameIterator(testing.allocator);
     defer frame_it.deinit(testing.allocator);
 
     var idx: usize = 0;
@@ -538,50 +541,14 @@ test "Mp4Writer: write file" {
     try testing.expectEqual(null, try frame_it.nextAlloc(testing.allocator));
 }
 
-test "Mp4Writer.addStream: a failed allocation leaves no track behind" {
-    try testing.checkAllAllocationFailures(testing.allocator, addStreams, .{});
-}
-
-test "Mp4Writer.addStream: invalid time base" {
-    var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
-
-    var buffer: [1024]u8 = undefined;
-    var file_writer: FileWriter = undefined;
-    try file_writer.init(testing.io, testing.allocator, tmp_dir.dir, test_file, &buffer);
-    defer file_writer.deinit(testing.io);
-
-    const mp4_writer = &file_writer.mp4_writer;
-
-    const time_bases = [_]media.Rational{
-        .{ .num = 0, .den = 90000 },
-        .{ .num = 1, .den = 0 },
-        .{ .num = 0, .den = 0 },
-        .{ .num = 1, .den = std.math.maxInt(u32) + 1 },
-    };
-
-    for (time_bases) |time_base| {
-        const stream = media.Stream{
-            .codec = .h264,
-            .id = 3,
-            .time_base = time_base,
-            .config = .{ .video = .{ .width = 1920, .height = 1080 } },
-        };
-
-        try testing.expectEqual(error.InvalidTimeBase, mp4_writer.addStream(&stream));
-    }
-}
-
 test "Mp4Writer: write file with many streams" {
-    var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
+    var mem_writer = media.io.SeekableMemoryWriter.init(testing.allocator);
+    var seek_writer = media.io.SeekableWriter.fromMemoryWriter(&mem_writer);
+    defer mem_writer.deinit();
 
-    var buffer: [1024]u8 = undefined;
-    var file_writer: FileWriter = undefined;
-    try file_writer.init(testing.io, testing.allocator, tmp_dir.dir, test_file, &buffer);
-    defer file_writer.deinit(testing.io);
+    var mp4_writer = Mp4Writer.init(testing.allocator, &seek_writer, .{});
+    defer mp4_writer.deinit();
 
-    const mp4_writer = &file_writer.mp4_writer;
     const stream_count = 10;
     const first_stream_id = 5;
 
@@ -606,25 +573,215 @@ test "Mp4Writer: write file with many streams" {
     }
     try mp4_writer.writeTrailer();
 
-    const file = try tmp_dir.dir.openFile(testing.io, test_file, .{});
-    defer file.close(testing.io);
+    var reader = Io.Reader.fixed(mem_writer.written());
+    var seek_reader = media.io.SeekableReader.fromFixedReader(&reader);
 
-    var file_reader = file.reader(testing.io, &buffer);
-    var seek_reader = media.io.SeekableReader.fromFileReader(&file_reader);
+    var mp4_reader = try Mp4Reader.init(testing.allocator, &seek_reader);
+    defer mp4_reader.deinit(testing.allocator);
 
-    var reader = try Mp4Reader.init(testing.allocator, &seek_reader);
-    defer reader.deinit(testing.allocator);
+    try testing.expectEqual(stream_count, mp4_reader.moov.traks.items.len);
+    try testing.expectEqual(stream_count + 1, mp4_reader.moov.mvhd.next_track_id);
 
-    try testing.expectEqual(stream_count, reader.moov.traks.items.len);
-    try testing.expectEqual(stream_count + 1, reader.moov.mvhd.next_track_id);
-
-    for (reader.moov.traks.items, 0..) |*trak, idx| {
+    for (mp4_reader.moov.traks.items, 0..) |*trak, idx| {
         // Track ids are renumbered from 1, 0 is not a valid id.
         const track_id: u32 = @intCast(idx + 1);
         try testing.expectEqual(track_id, trak.tkhd.track_id);
 
-        var packet = (try reader.readFrameAlloc(testing.allocator, track_id, 0)).?;
+        var packet = (try mp4_reader.readFrameAlloc(testing.allocator, track_id, 0)).?;
         defer packet.deinit(testing.allocator);
         try testing.expectEqualSlices(u8, &.{@intCast(idx)}, packet.data);
     }
+}
+
+test "Mp4Writer: alternating streams" {
+    const video_stream = media.Stream{
+        .codec = .h264,
+        .id = 1,
+        .time_base = .ofDen(90000),
+        .config = .{ .video = .{ .width = 16, .height = 16 } },
+    };
+
+    const audio_stream = media.Stream{
+        .codec = .aac,
+        .id = 2,
+        .time_base = .ofDen(44100),
+        .config = .{ .audio = .{ .channels = 2, .sample_rate = 44100 } },
+    };
+
+    // Each frame ends the chunk of the other stream. The trailer adds the last chunks without
+    // allocating, so every count is tested to hit the ones where the tables are full.
+    for (2..101) |frame_count| {
+        var mem_writer = media.io.SeekableMemoryWriter.init(testing.allocator);
+        var seek_writer = media.io.SeekableWriter.fromMemoryWriter(&mem_writer);
+        defer mem_writer.deinit();
+
+        var mp4_writer = Mp4Writer.init(testing.allocator, &seek_writer, .{});
+        defer mp4_writer.deinit();
+
+        try mp4_writer.writeHeader();
+        try mp4_writer.addStream(&video_stream);
+        try mp4_writer.addStream(&audio_stream);
+
+        for (0..frame_count) |idx| {
+            const payload = [_]u8{@intCast(idx)};
+            var packet: media.Packet = .fromSlice(&payload);
+            packet.dts = @intCast(idx / 2);
+            packet.pts = packet.dts;
+            packet.duration = 1;
+            packet.stream_id = @intCast(idx % 2 + 1);
+            try mp4_writer.writeFrame(packet);
+        }
+        try mp4_writer.writeTrailer();
+
+        var reader = Io.Reader.fixed(mem_writer.written());
+        var seek_reader = media.io.SeekableReader.fromFixedReader(&reader);
+
+        var mp4_reader = try Mp4Reader.init(testing.allocator, &seek_reader);
+        defer mp4_reader.deinit(testing.allocator);
+
+        for (0..frame_count) |idx| {
+            var packet = (try mp4_reader.readFrameAlloc(testing.allocator, @intCast(idx % 2 + 1), idx / 2)).?;
+            defer packet.deinit(testing.allocator);
+            try testing.expectEqualSlices(u8, &.{@intCast(idx)}, packet.data);
+        }
+    }
+}
+
+test "Mp4Writer: variable frame durations" {
+    const last_duration = 1000;
+
+    for (1..101) |frame_count| {
+        var mem_writer = media.io.SeekableMemoryWriter.init(testing.allocator);
+        var seek_writer = media.io.SeekableWriter.fromMemoryWriter(&mem_writer);
+        defer mem_writer.deinit();
+
+        var mp4_writer = Mp4Writer.init(testing.allocator, &seek_writer, .{});
+        defer mp4_writer.deinit();
+
+        try mp4_writer.writeHeader();
+        try mp4_writer.addStream(&.{
+            .codec = .h264,
+            .id = 1,
+            .time_base = .ofDen(90000),
+            .config = .{ .video = .{ .width = 16, .height = 16 } },
+        });
+
+        var dts: i64 = 0;
+        for (0..frame_count) |idx| {
+            const payload = [_]u8{@intCast(idx)};
+            var packet: media.Packet = .fromSlice(&payload);
+            packet.dts = dts;
+            packet.pts = dts;
+            packet.duration = last_duration;
+            packet.stream_id = 1;
+            try mp4_writer.writeFrame(packet);
+            dts += @intCast(idx + 1);
+        }
+        try mp4_writer.writeTrailer();
+
+        var reader = Io.Reader.fixed(mem_writer.written());
+        var seek_reader = media.io.SeekableReader.fromFixedReader(&reader);
+
+        var mp4_reader = try Mp4Reader.init(testing.allocator, &seek_reader);
+        defer mp4_reader.deinit(testing.allocator);
+
+        var frame_it = try mp4_reader.frameIterator(testing.allocator);
+        defer frame_it.deinit(testing.allocator);
+
+        for (0..frame_count) |idx| {
+            var packet = (try frame_it.nextAlloc(testing.allocator)).?;
+            defer packet.deinit(testing.allocator);
+            try testing.expectEqualSlices(u8, &.{@intCast(idx)}, packet.data);
+            try testing.expectEqual(if (idx + 1 == frame_count) last_duration else idx + 1, packet.duration);
+        }
+        try testing.expectEqual(null, try frame_it.nextAlloc(testing.allocator));
+    }
+}
+
+test "Mp4Writer: a chunk is ended when it reaches the maximum size" {
+    var mem_writer = media.io.SeekableMemoryWriter.init(testing.allocator);
+    var seek_writer = media.io.SeekableWriter.fromMemoryWriter(&mem_writer);
+    defer mem_writer.deinit();
+
+    var mp4_writer = Mp4Writer.init(testing.allocator, &seek_writer, .{});
+    defer mp4_writer.deinit();
+
+    try mp4_writer.writeHeader();
+    try mp4_writer.addStream(&.{
+        .codec = .h264,
+        .id = 1,
+        .time_base = .ofDen(90000),
+        .config = .{ .video = .{ .width = 16, .height = 16 } },
+    });
+
+    const frame_count = 10;
+    const payload = try testing.allocator.alloc(u8, default_chunk_size / 4);
+    defer testing.allocator.free(payload);
+
+    for (0..frame_count) |idx| {
+        @memset(payload, @intCast(idx));
+        var packet: media.Packet = .fromSlice(payload);
+        packet.dts = @intCast(idx);
+        packet.pts = packet.dts;
+        packet.duration = 1;
+        packet.stream_id = 1;
+        try mp4_writer.writeFrame(packet);
+    }
+    try mp4_writer.writeTrailer();
+
+    var reader = Io.Reader.fixed(mem_writer.written());
+    var seek_reader = media.io.SeekableReader.fromFixedReader(&reader);
+
+    var mp4_reader = try Mp4Reader.init(testing.allocator, &seek_reader);
+    defer mp4_reader.deinit(testing.allocator);
+
+    // Chunks of 4, 4 and 2 frames.
+    const stbl = &mp4_reader.moov.traks.items[0].mdia.minf.stbl;
+    try testing.expectEqual(3, stbl.stco.?.entries.items.len);
+    try testing.expectEqualSlices(box.SampleToChunkEntry, &.{
+        .{ .first_chunk = 1, .samples_per_chunk = 4, .sample_description_index = 1 },
+        .{ .first_chunk = 3, .samples_per_chunk = 2, .sample_description_index = 1 },
+    }, stbl.stsc.entries.items);
+
+    for (0..frame_count) |idx| {
+        var packet = (try mp4_reader.readFrameAlloc(testing.allocator, 1, idx)).?;
+        defer packet.deinit(testing.allocator);
+        try testing.expectEqual(payload.len, packet.data.len);
+        try testing.expect(std.mem.allEqual(u8, packet.data, @intCast(idx)));
+    }
+}
+
+test "Mp4Writer.writeFrame: pts too far from dts" {
+    var mem_writer = media.io.SeekableMemoryWriter.init(testing.allocator);
+    var seek_writer = media.io.SeekableWriter.fromMemoryWriter(&mem_writer);
+    defer mem_writer.deinit();
+
+    var mp4_writer = Mp4Writer.init(testing.allocator, &seek_writer, .{});
+    defer mp4_writer.deinit();
+
+    const stream = media.Stream{
+        .codec = .h264,
+        .id = 3,
+        .time_base = .ofDen(90_000),
+        .config = .{ .video = .{ .width = 1920, .height = 1080 } },
+    };
+    try mp4_writer.addStream(&stream);
+
+    const timestamps = [_]struct { dts: i64, pts: i64 }{
+        .{ .dts = 0, .pts = std.math.maxInt(i32) + 1 },
+        .{ .dts = 0, .pts = std.math.minInt(i32) - 1 },
+        // The difference doesn't fit in an i64.
+        .{ .dts = std.math.minInt(i64), .pts = std.math.maxInt(i64) },
+    };
+
+    for (timestamps) |timestamp| {
+        var packet = media.Packet.fromSlice(&.{ 0x01, 0x02, 0x03 });
+        packet.dts = timestamp.dts;
+        packet.pts = timestamp.pts;
+        packet.stream_id = stream.id;
+        try testing.expectError(error.InvalidPacketTimestamp, mp4_writer.writeFrame(packet));
+    }
+
+    try testing.expectEqual(0, mp4_writer.moov.traks.items[0].mdia.minf.stbl.stsz.sample_count);
+    try testing.expectEqual(0, mem_writer.written().len);
 }
