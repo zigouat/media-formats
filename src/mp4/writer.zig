@@ -8,6 +8,7 @@ const Allocator = std.mem.Allocator;
 const SeekableWriter = media.io.SeekableWriter;
 
 const default_timescale = 1000;
+const default_chunk_size = 4 * 1024 * 1024;
 
 // Default Ftyp box
 var compatible_brands = [_][4]u8{ "isom".*, "mp42".* };
@@ -25,7 +26,7 @@ pub const Error = error{
     InvalidPacketTimestamp,
     /// The stream time base is invalid.
     ///
-    // / Either the numerator or denominator is zero, or the numerator/denominator is too large to fit in a u32.
+    /// Either the numerator or denominator is zero, or the numerator/denominator is too large to fit in a u32.
     InvalidTimeBase,
 } || Allocator.Error || Io.Writer.Error;
 
@@ -33,6 +34,7 @@ allocator: Allocator,
 writer: *SeekableWriter,
 moov: box.Moov,
 streams: std.ArrayList(Stream),
+last_packet_stream_id: u32,
 
 pub const InitConfig = struct {};
 
@@ -42,19 +44,43 @@ const Stream = struct {
     /// MP4 files only support timebases with a numerator of 1, so we store the numerator here to
     /// convert timestamps to the MP4 timescale.
     timebase_num: u32,
+    current_stsc: struct {
+        samples_per_chunk: u32,
+        chunk_offset: u64,
+    },
 
-    fn addSampleToTrak(stream: *Stream, allocator: Allocator, trak: *box.Trak, packet: *const media.Packet, pos: u64) !void {
+    fn init(timebase_num: u32) Stream {
+        return Stream{
+            .prev_dts = 0,
+            .prev_duration = 0,
+            .timebase_num = timebase_num,
+            .current_stsc = .{ .samples_per_chunk = 0, .chunk_offset = 0 },
+        };
+    }
+
+    fn addSampleToTrak(
+        stream: *Stream,
+        allocator: Allocator,
+        trak: *box.Trak,
+        packet: *const media.Packet,
+        pos: u64,
+        last_packet_stream_id: u32,
+    ) !void {
         const dts = std.math.mul(i64, packet.dts, stream.timebase_num) catch return error.InvalidPacketTimestamp;
         const pts = std.math.mul(i64, packet.pts, stream.timebase_num) catch return error.InvalidPacketTimestamp;
+        const offset = std.math.sub(i64, pts, dts) catch return error.InvalidPacketTimestamp;
+        _ = std.math.cast(i32, offset) orelse return error.InvalidPacketTimestamp;
+
         var duration = std.math.cast(u32, packet.duration *| stream.timebase_num) orelse 0;
 
         var stbl = &trak.mdia.minf.stbl;
-        try stbl.ensureUnusedCapacity(allocator, 1);
+        // We reserve 2 to account for the flush at the end of the stream, which adds a sample and a chunk.
+        try stbl.ensureUnusedCapacity(allocator, 2);
 
         if (stbl.stsz.sample_count != 0) {
             if (dts < stream.prev_dts) return error.InvalidPacketTimestamp;
             const delta = std.math.cast(u32, dts -| stream.prev_dts) orelse return error.InvalidPacketTimestamp;
-            try stbl.stts.addDelta(allocator, delta);
+            stbl.stts.addDeltaAssumeCapacity(delta);
             trak.mdia.mdhd.duration += delta;
             if (duration == 0) duration = delta;
         }
@@ -67,16 +93,29 @@ const Stream = struct {
             .duration = 0,
             .offset = 0,
         });
-        try stbl.addChunk(allocator, 1, pos);
+
+        if (stream.current_stsc.samples_per_chunk == 0) {
+            stream.current_stsc.samples_per_chunk = 1;
+            stream.current_stsc.chunk_offset = pos;
+        } else {
+            const chunk_size = pos - stream.current_stsc.chunk_offset;
+            if (packet.stream_id == last_packet_stream_id and chunk_size < default_chunk_size) {
+                stream.current_stsc.samples_per_chunk += 1;
+            } else {
+                stbl.addChunkAssumeCapacity(stream.current_stsc.samples_per_chunk, stream.current_stsc.chunk_offset);
+                stream.current_stsc = .{ .chunk_offset = pos, .samples_per_chunk = 1 };
+            }
+        }
 
         stream.prev_dts = dts;
         stream.prev_duration = duration;
     }
 
-    fn flushSampleDuration(stream: *Stream, allocator: Allocator, trak: *box.Trak) Allocator.Error!void {
+    fn flush(stream: *Stream, trak: *box.Trak) void {
         var stbl = &trak.mdia.minf.stbl;
         if (stbl.stsz.sample_count != 0) {
-            try stbl.stts.addDelta(allocator, stream.prev_duration);
+            stbl.stts.addDeltaAssumeCapacity(stream.prev_duration);
+            stbl.addChunkAssumeCapacity(stream.current_stsc.samples_per_chunk, stream.current_stsc.chunk_offset);
             trak.mdia.mdhd.duration += stream.prev_duration;
         }
     }
@@ -89,37 +128,34 @@ pub fn init(allocator: Allocator, writer: *SeekableWriter, _: InitConfig) Mp4Wri
         .writer = writer,
         .moov = .{ .mvhd = .{ .timescale = default_timescale }, .traks = .empty },
         .streams = .empty,
+        .last_packet_stream_id = std.math.maxInt(u32),
     };
 }
 
-pub fn deinit(self: *Mp4Writer) void {
-    self.moov.deinit(self.allocator);
-    self.streams.deinit(self.allocator);
+pub fn deinit(mp4_writer: *Mp4Writer) void {
+    mp4_writer.moov.deinit(mp4_writer.allocator);
+    mp4_writer.streams.deinit(mp4_writer.allocator);
 }
 
 /// Writes the header (ftyp box + empty mdat)
-pub fn writeHeader(self: *Mp4Writer) Io.Writer.Error!void {
-    try ftyp.write(self.writer.writer);
-    try box.Header.new(.mdat, 0).write(self.writer.writer);
+pub fn writeHeader(mp4_writer: *Mp4Writer) Io.Writer.Error!void {
+    try ftyp.write(mp4_writer.writer.writer);
+    try box.Header.new(.mdat, 0).write(mp4_writer.writer.writer);
 }
 
 /// Adds a new stream to the file.
-pub fn addStream(self: *Mp4Writer, stream: *const media.Stream) Error!void {
+pub fn addStream(mp4_writer: *Mp4Writer, stream: *const media.Stream) Error!void {
     if (stream.time_base.num == 0 or stream.time_base.den == 0) return error.InvalidTimeBase;
     const timebase_num = std.math.cast(u32, stream.time_base.num) orelse return error.InvalidTimeBase;
     _ = std.math.cast(u32, stream.time_base.den) orelse return error.InvalidTimeBase;
 
-    try self.moov.traks.ensureUnusedCapacity(self.allocator, 1);
-    try self.streams.ensureUnusedCapacity(self.allocator, 1);
-    var trak = try self.streamToTrak(stream);
+    try mp4_writer.moov.traks.ensureUnusedCapacity(mp4_writer.allocator, 1);
+    try mp4_writer.streams.ensureUnusedCapacity(mp4_writer.allocator, 1);
+    var trak = try mp4_writer.streamToTrak(stream);
     trak.tkhd.track_id = stream.id;
-    self.moov.traks.appendAssumeCapacity(trak);
-    self.streams.appendAssumeCapacity(.{
-        .prev_dts = 0,
-        .prev_duration = 0,
-        .timebase_num = timebase_num,
-    });
-    self.moov.mvhd.next_track_id += 1;
+    mp4_writer.moov.traks.appendAssumeCapacity(trak);
+    mp4_writer.streams.appendAssumeCapacity(.init(timebase_num));
+    mp4_writer.moov.mvhd.next_track_id += 1;
 }
 
 /// Writes a frame to the file.
@@ -133,11 +169,18 @@ pub fn addStream(self: *Mp4Writer, stream: *const media.Stream) Error!void {
 /// The packet duration is only used for the last packet of a stream if available.
 ///
 /// `dts` must be monotonic for each stream.
-pub fn writeFrame(self: *Mp4Writer, packet: media.Packet) Error!void {
-    for (self.moov.traks.items, 0..) |*trak, idx| if (trak.tkhd.track_id == packet.stream_id) {
-        const pos = self.writer.getPos();
-        try self.streams.items[idx].addSampleToTrak(self.allocator, trak, &packet, pos);
-        try self.writer.writer.writeAll(packet.data);
+pub fn writeFrame(mp4_writer: *Mp4Writer, packet: media.Packet) Error!void {
+    for (mp4_writer.moov.traks.items, 0..) |*trak, idx| if (trak.tkhd.track_id == packet.stream_id) {
+        const pos = mp4_writer.writer.getPos();
+        try mp4_writer.streams.items[idx].addSampleToTrak(
+            mp4_writer.allocator,
+            trak,
+            &packet,
+            pos,
+            mp4_writer.last_packet_stream_id,
+        );
+        try mp4_writer.writer.writer.writeAll(packet.data);
+        mp4_writer.last_packet_stream_id = packet.stream_id;
         return;
     };
 
@@ -148,15 +191,15 @@ pub fn writeFrame(self: *Mp4Writer, packet: media.Packet) Error!void {
 ///
 /// After calling this function, there must be no other call to this
 /// module except for `deinit`.
-pub fn writeTrailer(self: *Mp4Writer) !void {
-    const mdat_size: u32 = @intCast(self.writer.getPos() -| ftyp.size());
+pub fn writeTrailer(mp4_writer: *Mp4Writer) !void {
+    const mdat_size: u32 = @intCast(mp4_writer.writer.getPos() -| ftyp.size());
 
-    for (self.moov.traks.items, 0..) |*trak, idx| {
-        try self.streams.items[idx].flushSampleDuration(self.allocator, trak);
+    for (mp4_writer.moov.traks.items, 0..) |*trak, idx| {
+        mp4_writer.streams.items[idx].flush(trak);
     }
 
     // Write moov
-    var moov = &self.moov;
+    var moov = &mp4_writer.moov;
     for (moov.traks.items, 1..) |*trak, idx| {
         trak.tkhd.track_id = @intCast(idx);
         trak.tkhd.duration = trak.mdia.mdhd.duration * moov.mvhd.timescale / trak.timescale();
@@ -168,24 +211,24 @@ pub fn writeTrailer(self: *Mp4Writer) !void {
         if (trak.mediaType() == .video) {
             var stbl = &trak.mdia.minf.stbl;
             if (stbl.stss.?.samples.items.len == 0) {
-                stbl.stss.?.deinit(self.allocator);
+                stbl.stss.?.deinit(mp4_writer.allocator);
                 stbl.stss = null;
             }
 
             if (stbl.ctts.?.isEmpty()) {
-                stbl.ctts.?.deinit(self.allocator);
+                stbl.ctts.?.deinit(mp4_writer.allocator);
                 stbl.ctts = null;
             }
         }
     }
-    try moov.write(self.writer.writer);
+    try moov.write(mp4_writer.writer.writer);
 
-    try self.writer.seekTo(ftyp.size());
-    try self.writer.writer.writeInt(u32, mdat_size, .big);
-    try self.writer.flush();
+    try mp4_writer.writer.seekTo(ftyp.size());
+    try mp4_writer.writer.writer.writeInt(u32, mdat_size, .big);
+    try mp4_writer.writer.flush();
 }
 
-fn streamToTrak(self: *Mp4Writer, stream: *const media.Stream) Error!box.Trak {
+fn streamToTrak(mp4_writer: *Mp4Writer, stream: *const media.Stream) Error!box.Trak {
     const media_type = stream.mediaType();
     switch (stream.codec) {
         .aac, .h264, .h265 => {},
@@ -220,8 +263,8 @@ fn streamToTrak(self: *Mp4Writer, stream: *const media.Stream) Error!box.Trak {
         else => unreachable,
     };
 
-    var dinf = try box.Dinf.init(self.allocator);
-    errdefer dinf.deinit(self.allocator);
+    var dinf = try box.Dinf.init(mp4_writer.allocator);
+    errdefer dinf.deinit(mp4_writer.allocator);
 
     var stbl = box.Stbl.empty;
     switch (media_type) {
@@ -231,12 +274,12 @@ fn streamToTrak(self: *Mp4Writer, stream: *const media.Stream) Error!box.Trak {
         },
         else => {},
     }
-    try stbl.addSampleEntry(self.allocator, sample_entry);
-    errdefer stbl.deinit(self.allocator);
+    try stbl.addSampleEntry(mp4_writer.allocator, sample_entry);
+    errdefer stbl.deinit(mp4_writer.allocator);
 
     return .{
         .tkhd = .{
-            .track_id = self.moov.mvhd.next_track_id,
+            .track_id = mp4_writer.moov.mvhd.next_track_id,
             .volume = if (media_type == .audio) 0x0100 else 0,
             .width = if (media_type == .video) sample_entry.video.width else 0,
             .height = if (media_type == .video) sample_entry.video.height else 0,
