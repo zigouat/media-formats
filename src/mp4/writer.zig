@@ -35,6 +35,7 @@ writer: *SeekableWriter,
 moov: box.Moov,
 streams: std.ArrayList(Stream),
 last_packet_stream_id: u32,
+large_size_mdat: bool,
 
 pub const InitConfig = struct {};
 
@@ -128,7 +129,8 @@ pub fn init(allocator: Allocator, writer: *SeekableWriter, _: InitConfig) Mp4Wri
         .writer = writer,
         .moov = .{ .mvhd = .{ .timescale = default_timescale }, .traks = .empty },
         .streams = .empty,
-        .last_packet_stream_id = std.math.maxInt(u32),
+        .last_packet_stream_id = 0,
+        .large_size_mdat = false,
     };
 }
 
@@ -137,9 +139,11 @@ pub fn deinit(mp4_writer: *Mp4Writer) void {
     mp4_writer.streams.deinit(mp4_writer.allocator);
 }
 
-/// Writes the header (ftyp box + empty mdat)
+/// Writes the mp4 header
 pub fn writeHeader(mp4_writer: *Mp4Writer) Io.Writer.Error!void {
     try ftyp.write(mp4_writer.writer.writer);
+    // Write a `free` box that can be replaced by large size `mdat` box later.
+    try box.Header.new(.free, 8).write(mp4_writer.writer.writer);
     try box.Header.new(.mdat, 0).write(mp4_writer.writer.writer);
 }
 
@@ -172,6 +176,11 @@ pub fn addStream(mp4_writer: *Mp4Writer, stream: *const media.Stream) Error!void
 pub fn writeFrame(mp4_writer: *Mp4Writer, packet: media.Packet) Error!void {
     for (mp4_writer.moov.traks.items, 0..) |*trak, idx| if (trak.tkhd.track_id == packet.stream_id) {
         const pos = mp4_writer.writer.getPos();
+        if (!mp4_writer.large_size_mdat and pos + packet.data.len >= std.math.maxInt(u32)) {
+            try migrateToCo64(mp4_writer.allocator, &mp4_writer.moov);
+            mp4_writer.large_size_mdat = true;
+        }
+
         try mp4_writer.streams.items[idx].addSampleToTrak(
             mp4_writer.allocator,
             trak,
@@ -192,7 +201,7 @@ pub fn writeFrame(mp4_writer: *Mp4Writer, packet: media.Packet) Error!void {
 /// After calling this function, there must be no other call to this
 /// module except for `deinit`.
 pub fn writeTrailer(mp4_writer: *Mp4Writer) !void {
-    const mdat_size: u32 = @intCast(mp4_writer.writer.getPos() -| ftyp.size());
+    const curr_pos = mp4_writer.writer.getPos();
 
     for (mp4_writer.moov.traks.items, 0..) |*trak, idx| {
         mp4_writer.streams.items[idx].flush(trak);
@@ -223,8 +232,15 @@ pub fn writeTrailer(mp4_writer: *Mp4Writer) !void {
     }
     try moov.write(mp4_writer.writer.writer);
 
-    try mp4_writer.writer.seekTo(ftyp.size());
-    try mp4_writer.writer.writer.writeInt(u32, mdat_size, .big);
+    if (mp4_writer.large_size_mdat) {
+        const mdat_size = curr_pos -| ftyp.size();
+        try mp4_writer.writer.seekTo(ftyp.size());
+        try box.Header.new(.mdat, mdat_size).write(mp4_writer.writer.writer);
+    } else {
+        const mdat_size = curr_pos -| ftyp.size() -| box.Header.box_header_size;
+        try mp4_writer.writer.seekTo(ftyp.size() + box.Header.box_header_size);
+        try mp4_writer.writer.writer.writeInt(u32, @intCast(mdat_size), .big);
+    }
     try mp4_writer.writer.flush();
 }
 
@@ -274,6 +290,12 @@ fn streamToTrak(mp4_writer: *Mp4Writer, stream: *const media.Stream) Error!box.T
         },
         else => {},
     }
+
+    if (mp4_writer.large_size_mdat) {
+        stbl.co64 = .{ .entries = .empty };
+        stbl.stco = null;
+    }
+
     try stbl.addSampleEntry(mp4_writer.allocator, sample_entry);
     errdefer stbl.deinit(mp4_writer.allocator);
 
@@ -301,6 +323,23 @@ fn streamToTrak(mp4_writer: *Mp4Writer, stream: *const media.Stream) Error!box.T
             },
         },
     };
+}
+
+fn migrateToCo64(allocator: std.mem.Allocator, moov: *box.Moov) !void {
+    for (moov.traks.items) |*trak| {
+        const stbl = &trak.mdia.minf.stbl;
+        if (stbl.co64 != null) continue;
+        // +1 for flush in case this is the last packet.
+        stbl.co64 = .{ .entries = try .initCapacity(allocator, stbl.stco.?.entries.items.len + 1) };
+    }
+
+    for (moov.traks.items) |*trak| {
+        const stbl = &trak.mdia.minf.stbl;
+        if (stbl.stco == null) continue;
+        for (stbl.stco.?.entries.items) |entry| stbl.co64.?.entries.appendAssumeCapacity(entry);
+        stbl.stco.?.deinit(allocator);
+        stbl.stco = null;
+    }
 }
 
 const testing = std.testing;
@@ -749,6 +788,97 @@ test "Mp4Writer: a chunk is ended when it reaches the maximum size" {
         try testing.expectEqual(payload.len, packet.data.len);
         try testing.expect(std.mem.allEqual(u8, packet.data, @intCast(idx)));
     }
+}
+
+const four_gib = 1 << 32;
+const large_file_frame_size = 100;
+
+// Writes two frames for each of the streams 1 and 2, then one frame at `offset` for each item of
+// `stream_ids`, and checks that all the frames can be read back.
+//
+// The bytes skipped before `offset` are a hole in the file, they don't use any disk space.
+fn testLargeFile(offset: u64, stream_ids: []const u32) !void {
+    // Files are not sparse by default on Windows.
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+
+    const file = try tmp_dir.dir.createFile(testing.io, "test.mp4", .{ .read = true });
+    defer file.close(testing.io);
+
+    var write_buffer: [1024]u8 = undefined;
+    var file_writer = file.writer(testing.io, &write_buffer);
+    var seek_writer = media.io.SeekableWriter.fromFileWriter(&file_writer);
+
+    var mp4_writer = Mp4Writer.init(testing.allocator, &seek_writer, .{});
+    defer mp4_writer.deinit();
+
+    try mp4_writer.writeHeader();
+    for (1..3) |id| {
+        try mp4_writer.addStream(&.{
+            .codec = .h264,
+            .id = @intCast(id),
+            .time_base = .ofDen(90000),
+            .config = .{ .video = .{ .width = 16, .height = 16 } },
+        });
+    }
+
+    const first_stream_ids = [_]u32{ 1, 2, 1, 2 };
+    const frame_count = first_stream_ids.len + stream_ids.len;
+    for (0..frame_count) |idx| {
+        if (idx == first_stream_ids.len) try seek_writer.seekTo(offset);
+
+        const payload: [large_file_frame_size]u8 = @splat(@intCast(idx));
+        var packet: media.Packet = .fromSlice(&payload);
+        packet.dts = @intCast(idx);
+        packet.pts = packet.dts;
+        packet.duration = 1;
+        packet.stream_id = if (idx < first_stream_ids.len) first_stream_ids[idx] else stream_ids[idx - first_stream_ids.len];
+        try mp4_writer.writeFrame(packet);
+    }
+    try mp4_writer.writeTrailer();
+
+    var read_buffer: [1024]u8 = undefined;
+    var file_reader = file.reader(testing.io, &read_buffer);
+    var seek_reader = media.io.SeekableReader.fromFileReader(&file_reader);
+
+    var mp4_reader = try Mp4Reader.init(testing.allocator, &seek_reader);
+    defer mp4_reader.deinit(testing.allocator);
+
+    for (mp4_reader.moov.traks.items) |*trak| {
+        try testing.expect(trak.mdia.minf.stbl.stco == null);
+        try testing.expect(trak.mdia.minf.stbl.co64 != null);
+    }
+
+    // `dts` of stream 2 starts at 0 when read back, so the frames are read by stream.
+    var frames_read = [_]usize{ 0, 0 };
+    for (0..frame_count) |idx| {
+        const stream_id = if (idx < first_stream_ids.len) first_stream_ids[idx] else stream_ids[idx - first_stream_ids.len];
+        const frame_idx = &frames_read[stream_id - 1];
+        var packet = (try mp4_reader.readFrameAlloc(testing.allocator, stream_id, frame_idx.*)).?;
+        defer packet.deinit(testing.allocator);
+        frame_idx.* += 1;
+
+        const payload: [large_file_frame_size]u8 = @splat(@intCast(idx));
+        try testing.expectEqualSlices(u8, &payload, packet.data);
+    }
+}
+
+test "Mp4Writer: large file, both streams continue after 4 GiB" {
+    try testLargeFile(four_gib + 100, &.{ 1, 2, 1, 2 });
+}
+
+test "Mp4Writer: large file, a stream ends before 4 GiB" {
+    try testLargeFile(four_gib + 100, &.{ 1, 1 });
+}
+
+test "Mp4Writer: large file, the last frame crosses 4 GiB" {
+    try testLargeFile(four_gib - 10, &.{1});
+}
+
+test "Mp4Writer: large file, the size of mdat still fits in 32 bits" {
+    try testLargeFile(four_gib + 5 - large_file_frame_size, &.{1});
 }
 
 test "Mp4Writer.writeFrame: pts too far from dts" {
