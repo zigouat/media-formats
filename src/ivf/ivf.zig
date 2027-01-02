@@ -75,14 +75,14 @@ const Header = struct {
         };
     }
 
-    fn fromStream(stream: *const media.Stream) Header {
+    fn fromStream(stream: *const media.Stream) !Header {
         return .{
             .version = 0,
             .fourcc = switch (stream.codec) {
                 .vp8 => FourCC.vp8,
                 .vp9 => FourCC.vp9,
                 .av1 => FourCC.av1,
-                else => @fromBackingInt(0),
+                else => return error.UnsupportedCodec,
             },
             .width = @intCast(stream.config.video.width),
             .height = @intCast(stream.config.video.height),
@@ -115,6 +115,8 @@ pub const Reader = struct {
     } || Io.Reader.Error;
 
     /// Reads the next frame into the provided buffer.
+    ///
+    /// keyframe tag is only set for VP8 streams.
     pub fn next(ivf_reader: *Reader, buffer: []u8) NextError!?media.Packet {
         const size = ivf_reader.reader.peekInt(u32, .little) catch |err| switch (err) {
             error.EndOfStream => return null,
@@ -128,6 +130,7 @@ pub const Reader = struct {
         packet.dts = @bitCast(timestamp);
         packet.pts = @bitCast(timestamp);
         packet.stream_id = ivf_reader.stream.id;
+        packet.flags.keyframe = isKeyframe(ivf_reader.stream.codec, packet.data);
         return packet;
     }
 
@@ -155,7 +158,15 @@ pub const Reader = struct {
         packet.dts = @bitCast(timestamp);
         packet.pts = @bitCast(timestamp);
         packet.stream_id = ivf_reader.stream.id;
+        packet.flags.keyframe = isKeyframe(ivf_reader.stream.codec, packet.data);
         return packet;
+    }
+
+    fn isKeyframe(codec: media.Codec, data: []const u8) bool {
+        return switch (codec) {
+            .vp8 => data.len > 0 and data[0] & 1 == 0,
+            else => false,
+        };
     }
 };
 
@@ -168,8 +179,9 @@ pub const Writer = struct {
         return .{ .seek_writer = writer, .num_frames = 0 };
     }
 
-    pub fn writeHeader(ivf_writer: *Writer, stream: *const media.Stream) !void {
-        try Header.fromStream(stream).write(ivf_writer.seek_writer.writer);
+    pub fn writeHeader(ivf_writer: *Writer, stream: *const media.Stream) (error{UnsupportedCodec} || Io.Writer.Error)!void {
+        const ivf_header = try Header.fromStream(stream);
+        try ivf_header.write(ivf_writer.seek_writer.writer);
     }
 
     pub fn writeFrame(ivf_writer: *Writer, packet: *const media.Packet) !void {
@@ -288,10 +300,11 @@ test "Reader: read all frames" {
         try testing.expectEqual(240, ivf_reader.stream.config.video.height);
         try testing.expectEqual(10, ivf_reader.stream.nb_frames);
 
-        for (expected) |exp| {
+        for (expected, 0..) |exp, idx| {
             var packet = (try ivf_reader.nextAlloc(testing.allocator)).?;
             defer packet.deinit(testing.allocator);
 
+            try testing.expect(packet.flags.keyframe == (idx == 0));
             try testing.expectEqual(exp.@"0", packet.pts);
             try testing.expectEqual(exp.@"1", packet.data.len);
         }
