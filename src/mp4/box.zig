@@ -6,6 +6,7 @@ const Reader = std.Io.Reader;
 
 pub const BoxType = enum(u32) {
     ftyp = 0x66747970,
+    free = 0x66726565,
     moov = 0x6D6F6F76,
     mvhd = 0x6D766864,
     trak = 0x7472616B,
@@ -1175,8 +1176,8 @@ pub const Stbl = struct {
     /// Adds a sample entry to the Sample Table Box.
     /// The sample entry is cloned and owned by the Sample Table Box after this call,
     /// so the caller can safely deallocate it if needed.
-    pub fn addSampleEntry(self: *Stbl, allocator: Allocator, entry: SampleEntry) Allocator.Error!void {
-        try self.stsd.addEntry(allocator, try entry.clone(allocator));
+    pub fn addSampleEntry(stbl: *Stbl, allocator: Allocator, entry: SampleEntry) Allocator.Error!void {
+        try stbl.stsd.addEntry(allocator, try entry.clone(allocator));
     }
 
     /// Reserves space for `additional_count` more samples in each table that is present.
@@ -1218,14 +1219,19 @@ pub const Stbl = struct {
         }
     }
 
-    pub fn addChunkAssumeCapacity(self: *Stbl, samples_per_chunk: u32, chunk_offset: u64) void {
-        self.stco.?.entries.appendAssumeCapacity(@intCast(chunk_offset));
+    pub fn addChunkAssumeCapacity(stbl: *Stbl, samples_per_chunk: u32, chunk_offset: u64) void {
+        if (stbl.co64) |*co64|
+            co64.entries.appendAssumeCapacity(chunk_offset)
+        else
+            stbl.stco.?.entries.appendAssumeCapacity(@intCast(chunk_offset));
+
+        const first_chunk = if (stbl.co64) |*co64| co64.entries.items.len else stbl.stco.?.entries.items.len;
         const stsc_entry = SampleToChunkEntry{
-            .first_chunk = @intCast(self.stco.?.entries.items.len),
+            .first_chunk = @intCast(first_chunk),
             .samples_per_chunk = samples_per_chunk,
             .sample_description_index = 1, // always use the first sample description for now
         };
-        self.stsc.addEntryAssumeCapacity(stsc_entry);
+        stbl.stsc.addEntryAssumeCapacity(stsc_entry);
     }
 };
 
@@ -3984,43 +3990,49 @@ test "Stts: serialize-parse" {
 
 test "Stbl: adding samples doesn't allocate after ensureUnusedCapacity" {
     const allocator = std.testing.allocator;
-    var stbl: Stbl = .empty;
-    defer stbl.deinit(allocator);
-    stbl.co64 = .{ .entries = .empty };
 
-    try stbl.addSampleEntry(allocator, .{ .video = .{
-        .data_reference_index = 1,
-        .codec = .h264,
-        .width = 16,
-        .height = 16,
-        .codec_config = &.{},
-    } });
+    for ([_]bool{ false, true }) |use_co64| {
+        var stbl: Stbl = .empty;
+        defer stbl.deinit(allocator);
+        if (use_co64) {
+            stbl.stco = null;
+            stbl.co64 = .{ .entries = .empty };
+        }
 
-    const count = 100;
-    try stbl.ensureUnusedCapacity(allocator, count);
-    try std.testing.expect(stbl.co64.?.entries.capacity >= count);
+        try stbl.addSampleEntry(allocator, .{ .video = .{
+            .data_reference_index = 1,
+            .codec = .h264,
+            .width = 16,
+            .height = 16,
+            .codec_config = &.{},
+        } });
 
-    // Every value changes, so that each sample needs a new entry in all the tables.
-    for (0..count) |idx| {
-        const value: u32 = @intCast(idx);
-        stbl.stts.addDeltaAssumeCapacity(value);
-        stbl.addSampleAssumeCapacity(.{
-            .dts = 0,
-            .pts = value,
-            .duration = 0,
-            .is_sync = true,
-            .size = value,
-            .offset = 0,
-        });
-        stbl.addChunkAssumeCapacity(value, value);
+        const count = 100;
+        try stbl.ensureUnusedCapacity(allocator, count);
+
+        // Every value changes, so that each sample needs a new entry in all the tables.
+        for (0..count) |idx| {
+            const value: u32 = @intCast(idx);
+            stbl.stts.addDeltaAssumeCapacity(value);
+            stbl.addSampleAssumeCapacity(.{
+                .dts = 0,
+                .pts = value,
+                .duration = 0,
+                .is_sync = true,
+                .size = value,
+                .offset = 0,
+            });
+            stbl.addChunkAssumeCapacity(value, value);
+        }
+
+        const chunk_count = if (use_co64) stbl.co64.?.entries.items.len else stbl.stco.?.entries.items.len;
+        try std.testing.expectEqual(count, chunk_count);
+        try std.testing.expectEqual(count, stbl.stts.samples.items.len);
+        try std.testing.expectEqual(count, stbl.ctts.?.samples.items.len);
+        try std.testing.expectEqual(count, stbl.stss.?.samples.items.len);
+        try std.testing.expectEqual(count, stbl.stsz.samples.items.len);
+        try std.testing.expectEqual(count, stbl.stsc.entries.items.len);
     }
-
-    try std.testing.expectEqual(count, stbl.stts.samples.items.len);
-    try std.testing.expectEqual(count, stbl.ctts.?.samples.items.len);
-    try std.testing.expectEqual(count, stbl.stss.?.samples.items.len);
-    try std.testing.expectEqual(count, stbl.stsz.samples.items.len);
-    try std.testing.expectEqual(count, stbl.stsc.entries.items.len);
-    try std.testing.expectEqual(count, stbl.stco.?.entries.items.len);
 }
 
 test "Stbl: addSampleAssumeCapacity with negative timestamps" {
